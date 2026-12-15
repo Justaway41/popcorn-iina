@@ -1,4 +1,4 @@
-import type { Episode, EpisodeOrder, Media, MediaType } from "./stremio";
+import type { Episode, EpisodeOrder, Media, MediaType, StreamSubtitle } from "./stremio";
 import type { EpisodeWatchState, WatchHistoryEntry } from "./history";
 import type { StremioAddon } from "./addons";
 
@@ -31,6 +31,8 @@ export interface PlayItemPayload {
     resumePercent?: number;
     /** Release name of the chosen stream, which outlives the URL it was played from. */
     releaseName?: string;
+    /** Private playback-only URLs must stay out of history and NowPlaying. */
+    subtitleTracks?: StreamSubtitle[];
 }
 
 /** What the player is playing right now, so a stream list can mark the row it came from. */

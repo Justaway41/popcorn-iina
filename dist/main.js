@@ -70,10 +70,21 @@
     const resources = [...new Set((Array.isArray(manifest?.resources) ? manifest.resources : []).map((resource) => typeof resource === "string" ? resource : getString(getRecord(resource)?.name)).filter((resource) => supported.has(resource)))];
     if (resources.length === 0)
       throw new Error("Manifest does not provide a supported resource.");
+    const strings = (input) => Array.isArray(input) ? input.filter((entry) => typeof entry === "string" && Boolean(entry)) : [];
+    const subtitleScopes = (Array.isArray(manifest?.resources) ? manifest.resources : []).flatMap((resource) => {
+      const detail = getRecord(resource);
+      if (resource !== "subtitles" && detail?.name !== "subtitles")
+        return [];
+      return [{
+        types: strings(detail?.types ?? manifest?.types),
+        idPrefixes: strings(detail?.idPrefixes ?? manifest?.idPrefixes)
+      }];
+    });
     return {
       name,
       resources,
-      types: Array.isArray(manifest?.types) ? manifest.types.filter((type) => typeof type === "string" && Boolean(type)) : [],
+      ...subtitleScopes.length ? { subtitleScopes } : {},
+      types: strings(manifest?.types),
       catalogs: Array.isArray(manifest?.catalogs) ? manifest.catalogs.flatMap(parseCatalog) : []
     };
   }
@@ -473,6 +484,7 @@
   // src/shared/stremio.ts
   var CINEMETA_BASE_URL = "https://v3-cinemeta.strem.io";
   var CINEMETA_MANIFEST_URL = `${CINEMETA_BASE_URL}/manifest.json`;
+  var OPEN_SUBTITLES_BASE_URL = "https://opensubtitles-v3.strem.io";
   var LANGUAGE_ALIASES = [
     ["English", ["english", "eng"]],
     ["Japanese", ["japanese", "jpn"]],
@@ -491,6 +503,9 @@
   ];
   function buildCinemetaSeriesUrl(imdbId) {
     return `${CINEMETA_BASE_URL}/meta/series/${encodeURIComponent(imdbId)}.json`;
+  }
+  function buildOpenSubtitlesUrl(type, videoId) {
+    return `${OPEN_SUBTITLES_BASE_URL}/subtitles/${type}/${encodeURIComponent(videoId)}.json`;
   }
   function buildStremioStreamUrl(manifestUrl, type, videoId) {
     return buildStremioResourceUrl(manifestUrl, "stream", type, videoId);
@@ -563,6 +578,9 @@
   function isImdbId(value) {
     return /^tt\d+$/i.test(value.trim());
   }
+  function isCompatibleSubtitleId(value) {
+    return /^tt\d+(?::\d+:\d+)?$/i.test(value.trim());
+  }
   function parseSeriesEpisodes(value) {
     const videos = getRecord3(getRecord3(value)?.meta)?.videos;
     if (!Array.isArray(videos)) {
@@ -600,6 +618,29 @@
       return "";
     return line.slice(0, marker.index).trim().replace(/\s+/g, " ");
   }
+  function parseStreamSubtitles(value) {
+    if (!Array.isArray(value))
+      return [];
+    return value.flatMap((entry) => {
+      const item = getRecord3(entry);
+      const url = getString3(item?.url);
+      const lang = getString3(item?.lang);
+      if (!lang || !isSubtitleUrl(url))
+        return [];
+      return [{
+        url,
+        lang,
+        filename: getString3(item?.subtitleFileName) || getString3(item?.filename) || getString3(item?.name),
+        movieReleaseName: getString3(item?.movieReleaseName) || getString3(item?.release),
+        fps: (getPositiveNumber(item?.fpsMilli) || 0) / 1000 || getPositiveNumber(item?.fps) || 0,
+        season: getNonNegativeInteger(item?.season) || 0,
+        episode: getNonNegativeInteger(item?.episode) || 0
+      }];
+    });
+  }
+  function isSubtitleUrl(value) {
+    return /^https?:\/\/[^\s/?#@\\]+(?:[/?#][^\s\\]*)?$/i.test(value);
+  }
   function parsePlayableStreams(value) {
     const streams = getRecord3(value)?.streams;
     if (!Array.isArray(streams)) {
@@ -620,6 +661,7 @@
       const torrent = getRecord3(streamData?.torrent);
       const filename = getString3(behaviorHints?.filename) || getString3(streamData?.filename);
       const rawTitle = filename || providerTitle;
+      const subtitleTracks = parseStreamSubtitles(stream?.subtitles);
       const metadata = [name, providerTitle, description, filename].join(" ");
       const structuredCached = getBoolean(service?.cached) ?? getBoolean(streamData?.cached);
       const structuredSeeders = getNonNegativeInteger(torrent?.seeders) ?? getNonNegativeInteger(streamData?.seeders);
@@ -633,6 +675,7 @@
         size: structuredSize || metadata.match(/(?:💾\s*)?([\d.]+\s*[KMGT]B)\b/i)?.[1] || "",
         audioLanguages: parseAudioLanguages(metadata),
         subtitleLanguages: parseSubtitleLanguages(stream?.subtitles),
+        ...subtitleTracks.length ? { subtitleTracks } : {},
         cached: structuredCached ?? parseCacheStatus(metadata),
         seeders: structuredSeeders ?? parseSeeders(metadata),
         showTitle: parseReleaseShowTitle(description)
@@ -1212,9 +1255,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.7.2",
+    version: "2.8.0",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 29,
+    ghVersion: 30,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
@@ -2835,6 +2878,553 @@
     return typeof value === "string" ? value.trim() : "";
   }
 
+  // src/plugin/subtitle-sync.ts
+  var TIMING = /^(\d{1,3}:\d\d:\d\d[,.]\d{3})\s*-->\s*(\d{1,3}:\d\d:\d\d[,.]\d{3})/gm;
+  function milliseconds(time) {
+    const [hours, minutes, seconds, fraction] = time.split(/[:,.]/).map(Number);
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
+  }
+  function timestamp2(ms) {
+    const whole = Math.floor(ms / 1000);
+    return [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60].map((n) => String(n).padStart(2, "0")).join(":") + "," + String(ms % 1000).padStart(3, "0");
+  }
+  function shiftSrt(text, offset) {
+    return text.replace(/\r\n?/g, `
+`).split(/\n[ \t]*\n+/).flatMap((block) => {
+      let keep = false;
+      const shifted = block.replace(TIMING, (_, from, to) => {
+        const start = milliseconds(from) - offset;
+        const end = milliseconds(to) - offset;
+        keep = end > 0 && end > start;
+        return timestamp2(Math.max(0, start)) + " --> " + timestamp2(Math.max(0, end));
+      });
+      return keep ? [shifted] : [];
+    }).join(`
+
+`) + `
+`;
+  }
+  function createCueMatcher(text, duration) {
+    const cues = [];
+    let last = 0;
+    for (const match of text.matchAll(TIMING)) {
+      const start = milliseconds(match[1]);
+      const end = milliseconds(match[2]);
+      if (end <= start)
+        continue;
+      cues.push({ start, end });
+      last = Math.max(last, end);
+    }
+    const excess = last - Math.round(duration * 1000);
+    if (cues.length < 20 || excess <= 5000 || excess > Math.min(120000, duration * 1000 * 0.05))
+      return null;
+    let previous = [];
+    let lastStart = -1;
+    return (start, end, current) => {
+      if (start === lastStart || end - start < 500)
+        return;
+      if (start < lastStart || start - lastStart > 15000)
+        previous = [];
+      lastStart = start;
+      const possible = cues.filter((cue) => Math.abs(cue.start - start - (current ?? excess)) <= (current === undefined ? 15000 : 5000) && Math.abs(cue.end - cue.start - (end - start)) <= 3).map((cue) => cue.start - start);
+      const repeated = possible.filter((delta) => previous.some((old) => Math.abs(old - delta) <= 5));
+      if (possible.length)
+        previous = possible;
+      if (repeated.length === 1)
+        return repeated[0];
+      if (current === undefined && end - start >= 1500 && possible.length === 1 && Math.abs(possible[0] - excess) <= 2000)
+        return possible[0];
+    };
+  }
+  function currentCue(secondary) {
+    const prefix = secondary ? "secondary-sub-" : "sub-";
+    const start = Math.round(iina.mpv.getNumber(prefix + "start") * 1000);
+    const end = Math.round(iina.mpv.getNumber(prefix + "end") * 1000);
+    return end > start ? { start, end } : null;
+  }
+  function secondaryAvailable() {
+    const secondary = iina.mpv.getString("secondary-sid");
+    return secondary === "no" || secondary === "auto";
+  }
+  function hideReference(reference) {
+    const { mpv } = iina;
+    if (!secondaryAvailable() || mpv.getString("sid") === reference)
+      return;
+    const secondary = mpv.getString("secondary-sid");
+    const active2 = () => mpv.getString("secondary-sid") === reference && !mpv.getFlag("secondary-sub-visibility");
+    const visible = mpv.getFlag("secondary-sub-visibility");
+    const dispose = () => {
+      if (mpv.getString("secondary-sid") === reference)
+        mpv.command("set", ["secondary-sid", secondary]);
+      if (visible && !mpv.getFlag("secondary-sub-visibility"))
+        mpv.set("secondary-sub-visibility", true);
+    };
+    try {
+      mpv.set("secondary-sub-visibility", false);
+      mpv.command("set", ["secondary-sid", reference]);
+      if (active2())
+        return { active: active2, dispose };
+    } catch {}
+    dispose();
+  }
+  function followReference(reference, match, offset, replace) {
+    const { mpv } = iina;
+    let id = mpv.getString("sid");
+    return {
+      update() {
+        if (mpv.getString("sid") !== id)
+          return false;
+        const cue = currentCue(true);
+        if (!cue)
+          return true;
+        const delta = match(cue.start, cue.end, offset);
+        if (delta !== undefined && Math.abs(delta - offset) > 100) {
+          replace(delta);
+          const next = mpv.getString("sid") || "";
+          if (!/^\d+$/.test(next) || next === id || next === reference)
+            return false;
+          mpv.command("sub-remove", [id]);
+          id = next;
+          offset = delta;
+        }
+        return true;
+      }
+    };
+  }
+
+  // src/plugin/subtitles.ts
+  var languages = {
+    en: "eng",
+    ja: "jpn",
+    hi: "hin",
+    es: "spa",
+    fr: "fra",
+    de: "deu",
+    ko: "kor",
+    zh: "zho",
+    it: "ita",
+    pt: "por",
+    ru: "rus",
+    ta: "tam",
+    te: "tel",
+    ar: "ara"
+  };
+  function subtitleLanguage(tag) {
+    const code = tag.trim().toLowerCase().split(/[-_]/)[0];
+    return normalizeLanguage(code.length === 2 ? languages[code] || code : code);
+  }
+  function trackLabel(value) {
+    if (/[\x00-\x1f\x7f/\\?#@=]|%[a-f\d]{2}/i.test(value))
+      return "";
+    const label = value.trim().replace(/\.(srt|ass|ssa|vtt|mkv|mp4)$/i, "");
+    return label.length > 68 ? label.slice(0, 29) + "…" + label.slice(-36) : label;
+  }
+  function stem(value) {
+    return value.toLowerCase().replace(/\.(srt|ass|ssa|vtt)$/, "").replace(/[._ -](en|eng|english|sdh|hi)$/, "").replace(/\.(mkv|mp4|avi|m4v)$/, "").replace(/[^\p{L}\d]/gu, "");
+  }
+  function source(name) {
+    return name.toUpperCase().replace(/[ ._-]/g, "").match(/WEBDL|WEBRIP|BLURAY|UHDTV|HDTV|DVDRIP|BDRIP/)?.[0] || "";
+  }
+  function edition(name) {
+    return name.toLowerCase().replace(/[ ._’-]/g, "").match(/extended|directorscut|theatrical|uncut|remastered/)?.[0] || "";
+  }
+  function episodeOf(name) {
+    const match = /(?:^|[^a-z0-9])(?:s(\d{1,3})[ ._-]*e|(\d{1,2})x)(\d{1,4})(?!\d)/i.exec(name);
+    return match ? { season: Number(match[1] || match[2]), episode: Number(match[3]) } : null;
+  }
+  function subtitleCandidates(data, provider, language, release, fps, episode = episodeOf(release)) {
+    if (!data || typeof data !== "object" || !("subtitles" in data) || !Array.isArray(data.subtitles))
+      return [];
+    const origin = source(release);
+    const cut = edition(release);
+    const filename = stem(release);
+    const tokens = new Set(release.toLowerCase().split(/[^\p{L}\d]+/u).filter(Boolean));
+    return data.subtitles.flatMap((item) => {
+      if (typeof item?.lang !== "string" || subtitleLanguage(item.lang) !== language || typeof item.url !== "string" || !isSubtitleUrl(item.url))
+        return [];
+      const names = [item.movieReleaseName, item.subtitleFileName, item.filename, item.name, item.release].filter((name2) => typeof name2 === "string");
+      if (episode) {
+        if (Number(item.season) > 0 && Number(item.season) !== episode.season || Number(item.episode) > 0 && Number(item.episode) !== episode.episode)
+          return [];
+        for (const name2 of names) {
+          const found = episodeOf(name2);
+          if (found && (found.season !== episode.season || found.episode !== episode.episode))
+            return [];
+        }
+      }
+      const name = names.join(" ");
+      const words = new Set(name.toLowerCase().split(/[^\p{L}\d]+/u).filter(Boolean));
+      let shared = 0;
+      for (const word of words)
+        if (tokens.has(word))
+          shared++;
+      const overlap = shared / Math.max(tokens.size, words.size, 1);
+      const exact = Boolean(filename) && names.some((value) => stem(value) === filename);
+      const other = source(name);
+      const rate = Number(item.fpsMilli) / 1000 || Number(item.fps);
+      const compareRate = fps > 0 && rate > 0;
+      const otherCut = edition(name);
+      const conflict = origin && other && origin !== other || compareRate && Math.abs(rate - fps) >= 0.05 || otherCut !== cut && Boolean(otherCut || other);
+      const match = conflict ? "Different release" : exact ? "Filename match" : other || "Unverified";
+      const score = (conflict ? -20 : 0) + (exact ? 10 : 0) + (origin && origin === other ? 3 : 0) + (compareRate ? 1 : 0) + overlap;
+      const label = [item.subtitleFileName, item.filename, item.movieReleaseName, item.release, item.name].filter((value) => typeof value === "string").map(trackLabel).find((value) => value && subtitleLanguage(value) !== language) || "";
+      return [{
+        url: item.url,
+        provider: trackLabel(provider) || "Addon",
+        release: label,
+        score,
+        match,
+        automatic: !conflict
+      }];
+    });
+  }
+  function subtitleFormat(text) {
+    if (!text || text.length > 5000000 || /\x00|<html\b|<!doctype/i.test(text))
+      return "";
+    if (/^Dialogue:\s*[^,]*,\d+:\d\d:\d\d\.\d+/im.test(text))
+      return "ass";
+    if (/^\s*(?:\d+:)?\d\d:\d\d[.,]\d+\s*-->\s*(?:\d+:)?\d\d:\d\d[.,]\d+/m.test(text)) {
+      return text.trimStart().startsWith("WEBVTT") ? "vtt" : "srt";
+    }
+    return "";
+  }
+  function exceedsDuration(text, duration) {
+    if (!(duration > 0))
+      return false;
+    const end = /(?:-->\s*|^Dialogue:[^,]*,[^,]*,)(?:(\d+):)?(\d\d):(\d\d)[.,]/gim;
+    for (const match of text.matchAll(end)) {
+      if (Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3]) > duration + 5)
+        return true;
+    }
+    return false;
+  }
+  function hasLanguage(language) {
+    const { mpv } = iina;
+    const count = mpv.getNumber("track-list/count");
+    for (let i = 0;i < count; i++) {
+      const key = `track-list/${i}`;
+      if (mpv.getString(key + "/type") !== "sub")
+        continue;
+      const tag = mpv.getString(key + "/lang") || "";
+      if (subtitleLanguage(tag) === language)
+        return true;
+      if (!tag || tag === "und") {
+        const title = mpv.getString(key + "/title") || "";
+        if (title.split(/[^a-z]+/i).some((word) => subtitleLanguage(word) === language))
+          return true;
+      }
+    }
+    return false;
+  }
+  function startSubtitleSearch(context, preference, release, addons, manifest, json, tracks) {
+    const language = subtitleLanguage(preference);
+    const code = Object.values(languages).find((tag) => normalizeLanguage(tag) === language) || "";
+    if (!code || hasLanguage(language))
+      return null;
+    const { mpv } = iina;
+    const id = historyContextId(context);
+    const type = context.media.type;
+    const fps = mpv.getNumber("container-fps");
+    const episode = context.episode || episodeOf(release);
+    const initial = mpv.getString("sid");
+    const visible = mpv.getFlag("sub-visibility");
+    const started = Date.now();
+    const candidates = subtitleCandidates({ subtitles: tracks }, "Stream", language, release, fps, episode);
+    for (const candidate of candidates)
+      candidate.score += 2;
+    const files = [];
+    const queried = new Set;
+    let pending = 0;
+    let closed = false;
+    let downloadStarted;
+    let lastTick = started;
+    let elapsed = 0;
+    let paused = mpv.getFlag("pause");
+    let selected = false;
+    let downloadComplete = false;
+    let original;
+    let ready;
+    const recovery = [];
+    const reference = initial && /^\d+$/.test(initial) && !mpv.getFlag("current-tracks/sub/external") ? initial : "";
+    let hidden;
+    let following;
+    function releaseReference() {
+      hidden?.dispose();
+      hidden = undefined;
+      following = undefined;
+    }
+    let searching = true;
+    const cues = [];
+    let lastPosition;
+    async function lookup(provider, url) {
+      if (closed || queried.has(url))
+        return;
+      queried.add(url);
+      const data = await json.getJson(url);
+      if (closed)
+        return;
+      for (const item of subtitleCandidates(data, provider, language, release, fps, episode))
+        candidates.push(item);
+    }
+    function collect(request3) {
+      pending++;
+      request3.catch(() => {}).finally(() => {
+        pending--;
+      });
+    }
+    for (const addon of addons) {
+      if (!addon.enabled)
+        continue;
+      collect(manifest(addon).then((info) => {
+        if (!info.subtitleScopes?.some(({ types, idPrefixes }) => (!types.length || types.includes(type)) && (!idPrefixes.length || idPrefixes.some((prefix) => id.startsWith(prefix)))))
+          return;
+        return lookup(info.name, buildStremioResourceUrl(addon.manifestUrl, "subtitles", type, id));
+      }));
+    }
+    if (isCompatibleSubtitleId(id))
+      collect(lookup("OpenSubtitles", buildOpenSubtitlesUrl(type, id)));
+    const attempted = new Set;
+    const triedProviders = new Set;
+    const labels = new Map;
+    function trackId(path) {
+      const filename = iina.utils.resolvePath(path);
+      const count = mpv.getNumber("track-list/count");
+      for (let i = 0;i < count; i++) {
+        const key = `track-list/${i}`;
+        if (mpv.getString(key + "/type") === "sub" && mpv.getString(key + "/external-filename") === filename) {
+          return mpv.getString(key + "/id") || "";
+        }
+      }
+      return "";
+    }
+    function attach(download, sync) {
+      const { text, format, candidate } = download;
+      if (!files.length && hasLanguage(language)) {
+        closed = true;
+        return;
+      }
+      const aligned = typeof sync === "object";
+      const select = !selected && (sync === "original" ? secondaryAvailable() : aligned || candidate.automatic);
+      const path = `@tmp/popcorn-${started}-${Math.random().toString(36).slice(2)}.${format}`;
+      const detail = aligned ? "Aligned" : sync === "original" ? "Original timing" : candidate.automatic && candidate.release ? "" : candidate.match;
+      const label = [candidate.provider, candidate.release, detail].filter(Boolean).join(" · ");
+      const index = (labels.get(label) || 0) + 1;
+      labels.set(label, index);
+      const title = index === 1 ? label : `${label} (${index})`;
+      const load = (delta) => {
+        iina.file.write(path, delta === undefined ? text : shiftSrt(text, delta));
+        mpv.command("sub-add", [iina.utils.resolvePath(path), select ? "select" : "auto", title, code]);
+      };
+      files.push(path);
+      load(aligned ? sync.offset : undefined);
+      const id2 = trackId(path);
+      if (!id2) {
+        files.pop();
+        try {
+          iina.file.delete(path);
+        } catch {}
+        return;
+      }
+      if (sync === "original")
+        original = { path, id: id2 };
+      if (!downloadComplete) {
+        downloadComplete = true;
+        iina.core.osd(`${language} subtitles downloaded`);
+      }
+      if (!select || mpv.getString("sid") !== id2)
+        return;
+      if (sync === "original") {
+        hidden = hideReference(reference);
+        if (!hidden)
+          mpv.command("set", ["sid", reference]);
+        return;
+      }
+      selected = true;
+      if (original && trackId(original.path) === original.id && mpv.getString("secondary-sid") !== original.id) {
+        mpv.command("sub-remove", [original.id]);
+        files.splice(files.indexOf(original.path), 1);
+        try {
+          iina.file.delete(original.path);
+        } catch {}
+        original = undefined;
+      }
+      if (aligned) {
+        hidden ??= hideReference(reference);
+        if (hidden)
+          following = followReference(reference, sync.match, sync.offset, load);
+      } else {
+        releaseReference();
+      }
+    }
+    function update() {
+      if (hidden && (!hidden.active() || following && !following.update())) {
+        releaseReference();
+        closed = true;
+      }
+      if (closed)
+        return;
+      if (searching) {
+        const now = Date.now();
+        if (!paused)
+          elapsed += Math.max(0, Math.min(1000, now - lastTick));
+        lastTick = now;
+        paused = mpv.getFlag("pause");
+      }
+      const expected = hidden ? original?.id : initial;
+      if (!selected && (mpv.getString("sid") !== expected || mpv.getFlag("sub-visibility") !== visible)) {
+        releaseReference();
+        closed = true;
+        return;
+      }
+      if (reference && !selected) {
+        const position = mpv.getNumber("time-pos");
+        if (lastPosition !== undefined && Math.abs(position - lastPosition) > 2)
+          cues.length = 0;
+        lastPosition = position;
+        const cue = currentCue(Boolean(hidden));
+        if (cue && cue.start !== cues[cues.length - 1]?.start && cue.start <= position * 1000 + 250 && cue.end >= position * 1000 - 250) {
+          cues.push(cue);
+          if (cues.length > 12)
+            cues.shift();
+        }
+      }
+      if (ready) {
+        const duration = mpv.getNumber("duration");
+        if (!exceedsDuration(ready.text, duration)) {
+          attach(ready);
+        } else if (reference && !selected && ready.format === "srt" && recovery.length < 3) {
+          const match = createCueMatcher(ready.text, duration);
+          if (match) {
+            recovery.push({ download: ready, match });
+            if (!original)
+              attach(ready, "original");
+          }
+        }
+        ready = undefined;
+      }
+      if (elapsed >= 15000)
+        searching = false;
+      if (searching)
+        search(elapsed);
+      if (searching || closed)
+        return;
+      if (!selected && recovery.length) {
+        if (!cues.length)
+          return;
+        for (const { download, match } of recovery) {
+          let offset;
+          for (const cue of cues)
+            offset = match(cue.start, cue.end) ?? offset;
+          if (offset === undefined)
+            continue;
+          attach(download, { match, offset });
+          closed = true;
+          break;
+        }
+        cues.length = 0;
+        if (!closed)
+          return;
+      }
+      recovery.length = 0;
+      closed = true;
+    }
+    function search(elapsed2) {
+      if (downloadStarted !== undefined && elapsed2 - downloadStarted < 4000)
+        return;
+      if (files.length >= 3 || attempted.size >= 5) {
+        searching = false;
+        return;
+      }
+      if (pending && elapsed2 < 3000)
+        return;
+      const available = candidates.filter((item) => !attempted.has(item.url)).sort((a, b) => b.score - a.score);
+      const best = available.find((item) => item.automatic && (item.match === "Filename match" || !triedProviders.has(item.provider))) || available[0];
+      if (!best) {
+        if (!pending)
+          searching = false;
+        return;
+      }
+      if (!attempted.size) {
+        iina.core.osd(`Downloading ${language} subtitles…`);
+      }
+      attempted.add(best.url);
+      triedProviders.add(best.provider);
+      downloadStarted = elapsed2;
+      const attempt = attempted.size;
+      iina.http.get(best.url, { headers: {}, params: {}, data: {} }).then((response) => {
+        if (closed || !searching || attempt !== attempted.size || response.statusCode !== 200 || typeof response.text !== "string")
+          return;
+        const format = subtitleFormat(response.text);
+        if (!format)
+          return;
+        ready = { text: response.text, format, candidate: best };
+      }).catch(() => {}).finally(() => {
+        if (attempt === attempted.size)
+          downloadStarted = undefined;
+      });
+    }
+    return {
+      update,
+      dispose() {
+        closed = true;
+        releaseReference();
+        for (const path of files) {
+          try {
+            iina.file.delete(path);
+          } catch {}
+        }
+      }
+    };
+  }
+
+  // src/plugin/overlay-input.ts
+  var layout = {
+    right: [12, 6, 120],
+    bottom: [64, 12, 120],
+    width: [128, 27, 210],
+    height: [32, 6, 50]
+  };
+  var OVERLAY_BUTTON_LAYOUT = Object.entries(layout).map(([property, [min, vmin, max]]) => `${property}: clamp(${min}px, ${vmin}vmin, ${max}px);`).join(`
+`);
+  function contains(point, { frame }) {
+    if (![point.x, point.y, frame.width, frame.height].every(Number.isFinite) || frame.width <= 0 || frame.height <= 0)
+      return false;
+    const unit = Math.min(frame.width, frame.height) / 100;
+    const size = ([min, vmin, max]) => Math.max(min, Math.min(vmin * unit, max));
+    const right = frame.width - size(layout.right);
+    const bottom = size(layout.bottom);
+    return point.x >= right - size(layout.width) && point.x <= right && point.y >= bottom && point.y <= bottom + size(layout.height);
+  }
+  function createOverlayInput(current, activate) {
+    let pressed = null;
+    return {
+      down(point) {
+        pressed = null;
+        const button = current();
+        if (!button || !contains(point, button))
+          return false;
+        pressed = { button, point, cancelled: false };
+        return true;
+      },
+      up(point) {
+        const start = pressed;
+        pressed = null;
+        if (!start)
+          return false;
+        const button = current();
+        if (!start.cancelled && button && button.action === start.button.action && button.revision === start.button.revision && button.frame.width === start.button.frame.width && button.frame.height === start.button.frame.height && Math.hypot(point.x - start.point.x, point.y - start.point.y) <= 6 && contains(point, button)) {
+          activate(button.action);
+        }
+        return true;
+      },
+      cancel() {
+        if (pressed)
+          pressed.cancelled = true;
+        return false;
+      }
+    };
+  }
+
   // src/plugin/main.ts
   var { core, event, global, http, input, mpv, overlay, sidebar, utils } = iina;
   var preferences = createPlistSafeStore(iina.preferences);
@@ -2862,6 +3452,7 @@
   var scrobbleStopSent = false;
   var activeStreamUrl = "";
   var activeStreamRelease = "";
+  var activeSubtitleTracks;
   var lastHistorySyncAt = 0;
   var historySyncInFlight = false;
   var watchHistory = parseWatchHistory(preferences.get("watchHistory"));
@@ -2870,6 +3461,7 @@
   var recapInterval = null;
   var creditsInterval = null;
   var playbackRevision = 0;
+  var subtitles = null;
   var activeCour = Promise.resolve(null);
   var overlayAction = null;
   var overlayVisible = false;
@@ -3035,10 +3627,12 @@
     const previousContext = activePlaybackContext;
     const previousStreamUrl = activeStreamUrl;
     const previousStreamRelease = activeStreamRelease;
+    const previousSubtitleTracks = activeSubtitleTracks;
     const previousScrobbleStopSent = scrobbleStopSent;
     activePlaybackContext = payload.playbackContext || null;
     activeStreamUrl = url;
     activeStreamRelease = String(payload?.releaseName || "");
+    activeSubtitleTracks = payload.subtitleTracks;
     scrobbleStopSent = false;
     pendingResumePercent = typeof payload.resumePercent === "number" && Number.isFinite(payload.resumePercent) && payload.resumePercent >= 0 && payload.resumePercent <= 100 ? payload.resumePercent : null;
     isReplacingPlayback = true;
@@ -3051,6 +3645,7 @@
       activePlaybackContext = previousContext;
       activeStreamUrl = previousStreamUrl;
       activeStreamRelease = previousStreamRelease;
+      activeSubtitleTracks = previousSubtitleTracks;
       scrobbleStopSent = previousScrobbleStopSent;
       pendingResumePercent = null;
       isReplacingPlayback = false;
@@ -3084,6 +3679,7 @@
     activePlaybackContext = null;
     activeStreamUrl = "";
     activeStreamRelease = "";
+    activeSubtitleTracks = undefined;
     postNowPlaying();
     if (!offerNextEpisode || !context?.episode) {
       return;
@@ -3101,7 +3697,10 @@
     });
   }
   function clearIntro() {
+    overlayInput.cancel();
     playbackRevision += 1;
+    subtitles?.dispose();
+    subtitles = null;
     activeCour = Promise.resolve(null);
     introInterval = null;
     recapInterval = null;
@@ -3121,12 +3720,13 @@
   var OVERLAY_STYLE = `
     .skip-overlay {
         position: fixed;
-        right: clamp(12px, 6vmin, 120px);
-        bottom: clamp(64px, 12vmin, 120px);
+        ${OVERLAY_BUTTON_LAYOUT}
         z-index: 1000;
     }
     .skip-button {
-        padding: clamp(7px, 1.6vmin, 13px) clamp(13px, 3vmin, 24px);
+        width: 100%;
+        height: 100%;
+        padding: 0;
         border: none;
         border-radius: 999px;
         background: #ffffff;
@@ -3139,7 +3739,7 @@
     .skip-button:active { transform: scale(0.98); }
 `;
   function renderOverlayButton(action, label) {
-    return `<div class="skip-overlay">` + `<button class="skip-button" data-clickable type="button" ` + `onclick="iina.postMessage('overlayAction', { action: '${action}' })">${label}</button>` + `</div>`;
+    return `<div class="skip-overlay">` + `<button class="skip-button" type="button" ` + `onclick="iina.postMessage('overlayAction', { action: '${action}' })">${label}</button>` + `</div>`;
   }
   function handleOverlayAction(data) {
     const requested = data?.action || overlayAction;
@@ -3197,6 +3797,7 @@
     if (!windowReady)
       return;
     if (!overlayAction) {
+      overlayInput.cancel();
       if (!overlayVisible)
         return;
       overlay.hide();
@@ -3212,7 +3813,6 @@
     }
     if (overlayVisible)
       return;
-    overlay.setClickable(true);
     overlay.show();
     overlayVisible = true;
   }
@@ -3225,7 +3825,18 @@
     overlayAction = action;
     applyOverlayState();
   }
+  function updateSubtitles() {
+    if (!subtitles || !windowReady || isReplacingPlayback)
+      return;
+    try {
+      subtitles.update();
+    } catch {
+      subtitles.dispose();
+      subtitles = null;
+    }
+  }
   function handleTimePositionChanged() {
+    updateSubtitles();
     updateIntroOverlay();
     updatePlaybackMonitoring();
   }
@@ -3354,6 +3965,7 @@
       prefetchedNextEpisode = {
         url: stream.url,
         releaseName: stream.rawTitle,
+        ...stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {},
         title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` + `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
         playbackContext: {
           media: context.media,
@@ -3371,7 +3983,10 @@
     const cached = addonManifests.get(addon.manifestUrl);
     if (cached)
       return cached;
-    const manifest = parseAddonManifest(await json.getJson(addon.manifestUrl));
+    const manifest = json.getJson(addon.manifestUrl).then(parseAddonManifest).catch((error) => {
+      addonManifests.delete(addon.manifestUrl);
+      throw error;
+    });
     addonManifests.set(addon.manifestUrl, manifest);
     return manifest;
   }
@@ -3451,6 +4066,14 @@
     preferences.set(POPCORN_WINDOW_OPEN, open);
     preferences.sync();
   }
+  var overlayInput = createOverlayInput(() => {
+    if (!windowReady || !overlayVisible || !overlayAction || !activePlaybackContext || isReplacingPlayback)
+      return null;
+    return { action: overlayAction, revision: playbackRevision, frame: core.window.frame };
+  }, (action) => handleOverlayAction({ action }));
+  input.onMouseDown(input.MOUSE, overlayInput.down, input.PRIORITY_HIGH);
+  input.onMouseUp(input.MOUSE, overlayInput.up, input.PRIORITY_HIGH);
+  input.onMouseDrag(input.MOUSE, overlayInput.cancel);
   prepareSplash();
   global.onMessage("showPopcornSidebar", toggleSidebar);
   event.on("iina.window-loaded", () => {
@@ -3538,10 +4161,19 @@
       return;
     resolvePlaybackIntervals(revision);
     prefetchNextEpisode(revision);
+    const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
+    if (language) {
+      try {
+        subtitles = startSubtitleSearch(activePlaybackContext, language, activeStreamRelease || playingReleaseName(), parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")), loadAddonManifest, json, activeSubtitleTracks);
+      } catch {
+        logDebug("Popcorn: Subtitle lookup unavailable.");
+      }
+    }
   });
   event.on("mpv.pause.changed", () => {
     if (isReplacingPlayback)
       return;
+    updateSubtitles();
     updateIntroOverlay();
     if (mpv.getFlag("pause"))
       checkpointPlayback();
@@ -3565,6 +4197,7 @@
     activePlaybackContext = null;
     activeStreamUrl = "";
     activeStreamRelease = "";
+    activeSubtitleTracks = undefined;
     scrobbleStopSent = false;
     pendingResumePercent = null;
     isReplacingPlayback = false;

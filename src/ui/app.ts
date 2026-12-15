@@ -1346,6 +1346,7 @@ function renderStreams(
         iina.postMessage(MESSAGE_NAMES.PlayItem, {
             url: stream.url,
             releaseName: stream.rawTitle,
+            ...(stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {}),
             title: episode ? formatEpisodeTitle(media, episode) : media.name,
             playbackContext: {
                 media,

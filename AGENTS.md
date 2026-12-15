@@ -31,7 +31,7 @@ Before finishing a change:
 
 ## Project Scope
 
-Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.7.2`) for discovering media and playing direct streams supplied by configured Stremio addons.
+Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.8.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
 
 Supported behavior:
 
@@ -70,6 +70,9 @@ Open the owner file and its test first. Follow imports only when the actual flow
 | Global menu, `Shift+P`, managed player creation | `src/plugin/global.ts` | `src/plugin/global.test.ts` |
 | Player lifecycle, sidebar messages, playback orchestration | `src/plugin/main.ts` | `src/plugin/main.test.ts`, `src/plugin/playback.ts`, `src/plugin/playback.test.ts` |
 | Skip intro/recap/credits intervals, next-episode tail | `src/plugin/intro.ts` | `src/plugin/intro.test.ts`, overlay rendering in `src/plugin/main.ts` |
+| Overlay button geometry and native pointer handling | `src/plugin/overlay-input.ts` | `src/plugin/overlay-input.test.ts`, player wiring in `src/plugin/main.test.ts` |
+| Automatic subtitle search, release matching and temporary tracks | `src/plugin/subtitles.ts` | `src/plugin/subtitles.test.ts`, player wiring in `src/plugin/main.test.ts` |
+| Aligning SRT cues to embedded track timings | `src/plugin/subtitle-sync.ts` | `src/plugin/subtitle-sync.test.ts`, `src/plugin/main.test.ts` |
 | Display sleep prevention | `src/plugin/sleep.ts` | `src/plugin/constants.ts` |
 | IINA-side Trakt transport and serialization | `src/plugin/trakt.ts` | `src/plugin/trakt.test.ts` |
 | IINA preference migration | `src/plugin/preferences.ts` | `src/plugin/preferences.test.ts` |
@@ -201,6 +204,42 @@ IMDb-compatible video ID exists. Unknown metadata must remain visibly unknown ra
 guessed: a cached stream shows a filled dot, an uncached one a hollow ring, and an unreported one
 no dot at all.
 
+### Automatic subtitles
+
+On Popcorn file load, an explicit preferred subtitle language missing from mpv's track list
+triggers a separate playback search. Any language skips it. Direct subtitle links supplied with
+a stream travel only in PlayItem, including Next Episode, never in history or NowPlaying.
+Enabled subtitle addons receive the
+video ID within their declared types and ID prefixes. OpenSubtitles V3 also receives compatible
+IMDb IDs. Manifest requests share the player's next-episode cache. Neither stream selection nor
+the sidebar availability badge depends on this search.
+
+`src/plugin/subtitles.ts` rejects other episodes, ranks exact release names, source, frame rate
+and token overlap, and leaves conflicting cuts and frame rates for manual selection.
+Cues past the duration plus five seconds rule out automatic selection of the unmodified file. If no normal match
+works, `subtitle-sync.ts` can align a modestly overlong SRT to the selected embedded track.
+Match cue boundaries, never text. Require two agreeing offsets or one unique long cue backed
+by the runtime difference. The search budget counts active player time, excluding pauses and
+long gaps between events. Buffer up to 12 recent cue boundaries during download, dropping
+stale cues on seeks. Once downloads finish, local matching can wait through silent scenes for
+the rest of this file without more requests. A manual track or visibility change cancels it.
+While the corrected track is selected, an unused secondary slot can hold the hidden reference
+to detect later edits. Leave an existing secondary track alone. Replace the temporary SRT via
+sub-add then sub-remove because sub-reload discards language and title. Restore secondary state
+on deselection or disposal. Give other providers a turn before exhausting the download budget. Track titles use the provider and safe
+release name because IINA supplies the language. Missing metadata cannot guarantee sync.
+HTTP callbacks collect timed text only. Player events use IINA’s OSD once at the first actual
+subtitle download and once when mpv registers the first usable track. While awaiting alignment,
+select one recoverable SRT as “Original timing” and read embedded cues from the hidden secondary
+slot. Original captions may be off until matched. If the secondary slot is occupied or cannot be
+borrowed, list the original without selecting it and keep matching on the embedded primary.
+Only remove that entry after selecting a replacement and verifying the temporary path and track ID.
+A manual selection cancels automatic replacement. No search, sync, pause or alternate-track messages.
+Time-position and pause events load up to three temporary SRT, ASS or VTT tracks via mpv
+`sub-add`, selecting the first viable one unless the viewer changed tracks or visibility.
+Playback reset discards pending results and removes temporary files. Keep provider URLs out of
+mpv commands and track titles.
+
 ### Playback and next episode
 
 The sidebar keeps the stream list visible during playback startup. `PendingPlayback` in
@@ -268,12 +307,24 @@ and `mpv.pause.changed` paint it on IINA's main queue (including a paused seek o
 Synchronous chapter results can paint in `mpv.file-loaded`. No timer or polling was added.
 Overlay updates are gated on `windowReady`, and playback revisions still reject stale replies.
 The executable player-entry regression tests mock only IINA's native boundary, not the overlay
-logic. Real IINA playback, skip clicks and Next Episode still need manual validation after this fix.
+logic.
 
-Also keep the click an inline `onclick` in the rendered markup rather than a bound listener, call
-`setClickable(true)` **before** `show()`, and seek with `mpv.set("time-pos", …)`; `core.seekTo` and
-the mpv `seek` command were both unreliable here. This mirrors the arrangement proven in the sibling
-`jellyfin-iina` plugin.
+**Never enable native overlay clickability.** The 2026-10-09 IINA 1.5/macOS 27 crash stack passes
+through `PluginOverlayView.hitTest`, whose synchronous WebKit query spins a nested native run loop.
+The overlay stays visible but `setClickable(false)` avoids that path. `overlay-input.ts` shares
+one clamped layout between CSS and a high-priority player mouse-down/up handler. Input coordinates
+are window points, bottom-left origin; use `core.window.frame`, without Retina scaling or sidebar
+offsets. Only a press inside the active button is consumed; its release stays consumed even when
+cancelled, so it cannot become an IINA pause/fullscreen click. Drag, resize, changed playback/action,
+or a hidden/closed overlay cancels activation. Keep the real button's inline `onclick` for
+accessibility, and seek with `mpv.set("time-pos", …)` rather than `core.seekTo` or the mpv seek command.
+No timers, DOM queries on pointer movement, or HTTP-driven painting were added.
+
+Native synthetic-video checks on IINA 1.5 passed for Skip Intro and Next Episode in windowed and
+1920×1080 fullscreen playback, resized-window targeting, accessibility activation, and repeated
+pointer movement. The test used a separate temporary plugin and no user credentials; it was removed
+afterward. Long-running provider playback still needs user validation. The reported premature stop
+also had FFmpeg seek/MKV errors and early EOF; this overlay workaround does not repair bad stream data.
 
 Lookups are gated on the `skipSegments` preference (default **on**; `parseSkipSegments` treats an
 absent value as on so existing installs keep the feature). Per the security rules below, failures log
@@ -539,10 +590,13 @@ git var GIT_COMMITTER_IDENT
 
 ## Current Working State
 
-The `2.7.2` release raises `ghVersion` to 29 and isolates Popcorn's managed player so other
-plugins cannot re-enable its splash controls. The identifier is unchanged to preserve settings:
-replace the existing plugin, never add a duplicate. This machine has the tested local build
-still labeled `2.7.1`; publishing does not replace it automatically.
+The `2.8.0` release raises `ghVersion` to 30 and adds automatic subtitle downloads, timing
+alignment and safer overlay input. The identifier stays unchanged to preserve settings.
+Install only one copy of Popcorn at a time.
+IINA 1.5.2 verified English alignment on the actual Doctor X S01E01 stream at the opening,
+after skipping to 00:49.5 before the first cue (English begins at 01:07.252), and resuming
+at 29:59.7. Synthetic playback with sampled timings verified the later edit and
+backward seek. No full episode playback test was performed.
 
 Debugging handoff: `docs/superpowers/specs/2026-09-18-navigation-simkl-debug-findings.md` records
 the confirmed next-episode and Simkl cross-device sync failures with their reproductions. S1-S7 and

@@ -77,6 +77,8 @@ import {
 } from "./intro";
 import { createPlistSafeStore, parseLanguagePreference } from "./preferences";
 import { formatError, isHttpUrl, logDebug, sanitizeMediaTitle } from "./utils";
+import { startSubtitleSearch } from "./subtitles";
+import { createOverlayInput, OVERLAY_BUTTON_LAYOUT } from "./overlay-input";
 
 const { core, event, global, http, input, mpv, overlay, sidebar, utils } = iina;
 // Every write goes through here: IINA's property list cannot hold a null, and one in the value
@@ -108,6 +110,7 @@ let scrobbleStopSent = false;
 /** The stream playing now, reported to the sidebar so it can mark that row. */
 let activeStreamUrl = "";
 let activeStreamRelease = "";
+let activeSubtitleTracks: PlayItemPayload["subtitleTracks"];
 let lastHistorySyncAt = 0;
 let historySyncInFlight = false;
 let watchHistory = parseWatchHistory(preferences.get("watchHistory"));
@@ -119,6 +122,7 @@ let introInterval: IntroInterval | null = null;
 let recapInterval: IntroInterval | null = null;
 let creditsInterval: IntroInterval | null = null;
 let playbackRevision = 0;
+let subtitles: ReturnType<typeof startSubtitleSearch> = null;
 let activeCour: Promise<AnimeCourEpisode | null> = Promise.resolve(null);
 let overlayAction: OverlayAction | null = null;
 let overlayVisible = false;
@@ -128,7 +132,7 @@ let prefetchedNextEpisode: PlayItemPayload | null = null;
 let prefetchedNextEpisodeAt = 0;
 /** Debrid links can expire within the hour; past this the sidebar picks a fresh one instead. */
 const PREFETCH_FRESH_MS = 30 * 60_000;
-const addonManifests = new Map<string, AddonManifest>();
+const addonManifests = new Map<string, Promise<AddonManifest>>();
 
 function setPlayerUIHidden(hidden: boolean): void {
     // IINA loads every enabled plugin in every player; don't override another plugin's UI.
@@ -306,10 +310,12 @@ function playItem(payload: PlayItemPayload): void {
     const previousContext = activePlaybackContext;
     const previousStreamUrl = activeStreamUrl;
     const previousStreamRelease = activeStreamRelease;
+    const previousSubtitleTracks = activeSubtitleTracks;
     const previousScrobbleStopSent = scrobbleStopSent;
     activePlaybackContext = payload.playbackContext || null;
     activeStreamUrl = url;
     activeStreamRelease = String(payload?.releaseName || "");
+    activeSubtitleTracks = payload.subtitleTracks;
     scrobbleStopSent = false;
     pendingResumePercent = typeof payload.resumePercent === "number" &&
         Number.isFinite(payload.resumePercent) &&
@@ -329,6 +335,7 @@ function playItem(payload: PlayItemPayload): void {
         activePlaybackContext = previousContext;
         activeStreamUrl = previousStreamUrl;
         activeStreamRelease = previousStreamRelease;
+        activeSubtitleTracks = previousSubtitleTracks;
         scrobbleStopSent = previousScrobbleStopSent;
         pendingResumePercent = null;
         isReplacingPlayback = false;
@@ -373,6 +380,7 @@ function handleEndFile(): void {
     activePlaybackContext = null;
     activeStreamUrl = "";
     activeStreamRelease = "";
+    activeSubtitleTracks = undefined;
     postNowPlaying();
     if (!offerNextEpisode || !context?.episode) {
         return;
@@ -393,7 +401,10 @@ function handleEndFile(): void {
 }
 
 function clearIntro(): void {
+    overlayInput.cancel();
     playbackRevision += 1;
+    subtitles?.dispose();
+    subtitles = null;
     activeCour = Promise.resolve(null);
     introInterval = null;
     recapInterval = null;
@@ -420,12 +431,13 @@ const OVERLAY_LABELS: Record<OverlayAction, string> = {
 const OVERLAY_STYLE = `
     .skip-overlay {
         position: fixed;
-        right: clamp(12px, 6vmin, 120px);
-        bottom: clamp(64px, 12vmin, 120px);
+        ${OVERLAY_BUTTON_LAYOUT}
         z-index: 1000;
     }
     .skip-button {
-        padding: clamp(7px, 1.6vmin, 13px) clamp(13px, 3vmin, 24px);
+        width: 100%;
+        height: 100%;
+        padding: 0;
         border: none;
         border-radius: 999px;
         background: #ffffff;
@@ -439,14 +451,12 @@ const OVERLAY_STYLE = `
 `;
 
 /**
- * Simple mode rather than `loadFile`: loading a page is asynchronous, so clickability set while
- * it is still loading is lost, which silently breaks any interval starting near zero. Simple mode
- * has no load to race. The click is an inline handler for the same reason - it is evaluated when
- * the button is pressed rather than bound during a parse that may precede the bridge.
+ * Pointer input goes through the player; retain a real button and inline handler for
+ * accessibility activation, without ever enabling IINA's native WebKit hit-test loop.
  */
 function renderOverlayButton(action: OverlayAction, label: string): string {
     return `<div class="skip-overlay">` +
-        `<button class="skip-button" data-clickable type="button" ` +
+        `<button class="skip-button" type="button" ` +
         `onclick="iina.postMessage('overlayAction', { action: '${action}' })">${label}</button>` +
         `</div>`;
 }
@@ -524,6 +534,7 @@ function ensureOverlayInitialized(): void {
 function applyOverlayState(): void {
     if (!windowReady) return;
     if (!overlayAction) {
+        overlayInput.cancel();
         if (!overlayVisible) return;
         overlay.hide();
         overlay.setClickable(false);
@@ -537,8 +548,8 @@ function applyOverlayState(): void {
         overlayLabel = label;
     }
     if (overlayVisible) return;
-    // Clickable before visible, matching the ordering that is known to work in practice.
-    overlay.setClickable(true);
+    // Native clickable overlays spin a nested run loop in hitTest and crash on macOS 27.
+    // Keep drawing here; the player input API handles pointer clicks instead.
     overlay.show();
     overlayVisible = true;
 }
@@ -556,7 +567,18 @@ function updateIntroOverlay(): void {
     applyOverlayState();
 }
 
+function updateSubtitles(): void {
+    if (!subtitles || !windowReady || isReplacingPlayback) return;
+    try {
+        subtitles.update();
+    } catch {
+        subtitles.dispose();
+        subtitles = null;
+    }
+}
+
 function handleTimePositionChanged(): void {
+    updateSubtitles();
     updateIntroOverlay();
     updatePlaybackMonitoring();
 }
@@ -758,6 +780,7 @@ async function prefetchNextEpisode(revision: number): Promise<void> {
             // Without this the overlay's own playback reports no release, and the sidebar has
             // nothing to match its rows against once the debrid link is reissued.
             releaseName: stream.rawTitle,
+            ...(stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {}),
             title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` +
                 `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
             playbackContext: {
@@ -776,7 +799,11 @@ async function prefetchNextEpisode(revision: number): Promise<void> {
 async function loadAddonManifest(addon: StremioAddon): Promise<AddonManifest> {
     const cached = addonManifests.get(addon.manifestUrl);
     if (cached) return cached;
-    const manifest = parseAddonManifest(await json.getJson(addon.manifestUrl));
+    // Subtitle lookup and next-episode prefetch can request the same manifest at file load.
+    const manifest = json.getJson(addon.manifestUrl).then(parseAddonManifest).catch((error) => {
+        addonManifests.delete(addon.manifestUrl);
+        throw error;
+    });
     addonManifests.set(addon.manifestUrl, manifest);
     return manifest;
 }
@@ -926,6 +953,14 @@ function markPopcornWindowOpen(open: boolean): void {
     preferences.sync();
 }
 
+const overlayInput = createOverlayInput(() => {
+    if (!windowReady || !overlayVisible || !overlayAction || !activePlaybackContext || isReplacingPlayback) return null;
+    return { action: overlayAction, revision: playbackRevision, frame: core.window.frame };
+}, (action) => handleOverlayAction({ action }));
+input.onMouseDown(input.MOUSE, overlayInput.down, input.PRIORITY_HIGH);
+input.onMouseUp(input.MOUSE, overlayInput.up, input.PRIORITY_HIGH);
+input.onMouseDrag(input.MOUSE, overlayInput.cancel);
+
 prepareSplash();
 global.onMessage("showPopcornSidebar", toggleSidebar);
 
@@ -1030,10 +1065,23 @@ event.on("mpv.file-loaded", () => {
     if (!activePlaybackContext) return;
     void resolvePlaybackIntervals(revision);
     void prefetchNextEpisode(revision);
+    const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
+    if (language) {
+        try {
+            subtitles = startSubtitleSearch(
+                activePlaybackContext, language, activeStreamRelease || playingReleaseName(),
+                parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")),
+                loadAddonManifest, json, activeSubtitleTracks
+            );
+        } catch {
+            logDebug("Popcorn: Subtitle lookup unavailable.");
+        }
+    }
 });
 
 event.on("mpv.pause.changed", () => {
     if (isReplacingPlayback) return;
+    updateSubtitles();
     updateIntroOverlay();
     if (mpv.getFlag("pause")) checkpointPlayback();
     else sendScrobble("start", mpv.getNumber("percent-pos"));
@@ -1054,6 +1102,7 @@ event.on("iina.window-will-close", () => {
     activePlaybackContext = null;
     activeStreamUrl = "";
     activeStreamRelease = "";
+    activeSubtitleTracks = undefined;
     scrobbleStopSent = false;
     pendingResumePercent = null;
     isReplacingPlayback = false;

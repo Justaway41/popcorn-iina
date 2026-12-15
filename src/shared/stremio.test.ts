@@ -624,3 +624,18 @@ test("reads the show title an addon parsed, and never guesses one", () => {
     expect(parseReleaseShowTitle("")).toBe("");
     expect(parseReleaseShowTitle("\u{1F4BE} 12 GB")).toBe("");
 });
+
+test("keeps playable stream subtitle links and release metadata separate from language labels", () => {
+    const [stream] = parsePlayableStreams({ streams: [{
+        url: "https://cdn.example/video",
+        subtitles: [
+            { lang: "eng", url: "https://subs.example/en", subtitleFileName: "Show.S01E02.srt", fpsMilli: 23976 },
+            { lang: "spa" }, { lang: "fra", url: "file:///local" }, null
+        ]
+    }] });
+    expect(stream.subtitleLanguages).toEqual(["English", "Spanish", "French"]);
+    expect(stream.subtitleTracks).toEqual([{
+        lang: "eng", url: "https://subs.example/en", filename: "Show.S01E02.srt", movieReleaseName: "",
+        fps: 23.976, season: 0, episode: 0
+    }]);
+});

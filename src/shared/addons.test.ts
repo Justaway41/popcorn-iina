@@ -280,3 +280,13 @@ test("a slow addon does not delay a faster addon's stream request", async () => 
     const result = await pending;
     expect(result.streams.map(({ title }) => title)).toEqual(["Slow", "Fast"]);
 });
+
+test("subtitle resource restrictions override the manifest defaults", () => {
+    expect(parseAddonManifest({
+        name: "Example", types: ["movie"], idPrefixes: ["tt"],
+        resources: ["subtitles", { name: "subtitles", types: ["series"], idPrefixes: ["kitsu:"] }]
+    }).subtitleScopes).toEqual([
+        { types: ["movie"], idPrefixes: ["tt"] },
+        { types: ["series"], idPrefixes: ["kitsu:"] }
+    ]);
+});

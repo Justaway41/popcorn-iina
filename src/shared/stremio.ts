@@ -28,7 +28,18 @@ export interface Episode {
     thumbnail: string;
 }
 
+export interface StreamSubtitle {
+    url: string;
+    lang: string;
+    filename: string;
+    movieReleaseName: string;
+    fps: number;
+    season: number;
+    episode: number;
+}
+
 export interface PlayableStream {
+    subtitleTracks?: StreamSubtitle[];
     title: string;
     rawTitle: string;
     url: string;
@@ -320,6 +331,29 @@ export function parseReleaseShowTitle(description: string): string {
     return line.slice(0, marker.index).trim().replace(/\s+/g, " ");
 }
 
+// Keep only fields needed by playback. Language-only entries still count for the sidebar.
+function parseStreamSubtitles(value: unknown): StreamSubtitle[] {
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((entry) => {
+        const item = getRecord(entry);
+        const url = getString(item?.url);
+        const lang = getString(item?.lang);
+        if (!lang || !isSubtitleUrl(url)) return [];
+        return [{
+            url, lang,
+            filename: getString(item?.subtitleFileName) || getString(item?.filename) || getString(item?.name),
+            movieReleaseName: getString(item?.movieReleaseName) || getString(item?.release),
+            fps: (getPositiveNumber(item?.fpsMilli) || 0) / 1000 || getPositiveNumber(item?.fps) || 0,
+            season: getNonNegativeInteger(item?.season) || 0,
+            episode: getNonNegativeInteger(item?.episode) || 0
+        }];
+    });
+}
+
+export function isSubtitleUrl(value: string): boolean {
+    return /^https?:\/\/[^\s/?#@\\]+(?:[/?#][^\s\\]*)?$/i.test(value);
+}
+
 export function parsePlayableStreams(value: unknown): PlayableStream[] {
     const streams = getRecord(value)?.streams;
     if (!Array.isArray(streams)) {
@@ -340,6 +374,7 @@ export function parsePlayableStreams(value: unknown): PlayableStream[] {
         const torrent = getRecord(streamData?.torrent);
         const filename = getString(behaviorHints?.filename) || getString(streamData?.filename);
         const rawTitle = filename || providerTitle;
+        const subtitleTracks = parseStreamSubtitles(stream?.subtitles);
         const metadata = [name, providerTitle, description, filename].join(" ");
         const structuredCached = getBoolean(service?.cached) ?? getBoolean(streamData?.cached);
         const structuredSeeders = getNonNegativeInteger(torrent?.seeders)
@@ -356,6 +391,7 @@ export function parsePlayableStreams(value: unknown): PlayableStream[] {
             size: structuredSize || metadata.match(/(?:💾\s*)?([\d.]+\s*[KMGT]B)\b/i)?.[1] || "",
             audioLanguages: parseAudioLanguages(metadata),
             subtitleLanguages: parseSubtitleLanguages(stream?.subtitles),
+            ...(subtitleTracks.length ? { subtitleTracks } : {}),
             cached: structuredCached ?? parseCacheStatus(metadata),
             seeders: structuredSeeders ?? parseSeeders(metadata),
             showTitle: parseReleaseShowTitle(description)

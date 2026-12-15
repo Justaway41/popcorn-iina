@@ -18,6 +18,7 @@ export interface StremioCatalog {
 export interface AddonManifest {
     name: string;
     resources: AddonResource[];
+    subtitleScopes?: Array<{ types: string[]; idPrefixes: string[] }>;
     types: string[];
     catalogs: StremioCatalog[];
 }
@@ -87,12 +88,21 @@ export function parseAddonManifest(value: unknown): AddonManifest {
         .map((resource) => typeof resource === "string" ? resource : getString(getRecord(resource)?.name))
         .filter((resource): resource is AddonResource => supported.has(resource as AddonResource)))];
     if (resources.length === 0) throw new Error("Manifest does not provide a supported resource.");
+    const strings = (input: unknown): string[] => Array.isArray(input)
+        ? input.filter((entry): entry is string => typeof entry === "string" && Boolean(entry)) : [];
+    const subtitleScopes = (Array.isArray(manifest?.resources) ? manifest.resources : []).flatMap((resource) => {
+        const detail = getRecord(resource);
+        if (resource !== "subtitles" && detail?.name !== "subtitles") return [];
+        return [{
+            types: strings(detail?.types ?? manifest?.types),
+            idPrefixes: strings(detail?.idPrefixes ?? manifest?.idPrefixes)
+        }];
+    });
     return {
         name,
         resources,
-        types: Array.isArray(manifest?.types)
-            ? manifest.types.filter((type): type is string => typeof type === "string" && Boolean(type))
-            : [],
+        ...(subtitleScopes.length ? { subtitleScopes } : {}),
+        types: strings(manifest?.types),
         catalogs: Array.isArray(manifest?.catalogs) ? manifest.catalogs.flatMap(parseCatalog) : []
     };
 }

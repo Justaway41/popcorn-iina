@@ -89,10 +89,21 @@
     const resources = [...new Set((Array.isArray(manifest?.resources) ? manifest.resources : []).map((resource) => typeof resource === "string" ? resource : getString(getRecord(resource)?.name)).filter((resource) => supported.has(resource)))];
     if (resources.length === 0)
       throw new Error("Manifest does not provide a supported resource.");
+    const strings = (input) => Array.isArray(input) ? input.filter((entry) => typeof entry === "string" && Boolean(entry)) : [];
+    const subtitleScopes = (Array.isArray(manifest?.resources) ? manifest.resources : []).flatMap((resource) => {
+      const detail = getRecord(resource);
+      if (resource !== "subtitles" && detail?.name !== "subtitles")
+        return [];
+      return [{
+        types: strings(detail?.types ?? manifest?.types),
+        idPrefixes: strings(detail?.idPrefixes ?? manifest?.idPrefixes)
+      }];
+    });
     return {
       name,
       resources,
-      types: Array.isArray(manifest?.types) ? manifest.types.filter((type) => typeof type === "string" && Boolean(type)) : [],
+      ...subtitleScopes.length ? { subtitleScopes } : {},
+      types: strings(manifest?.types),
       catalogs: Array.isArray(manifest?.catalogs) ? manifest.catalogs.flatMap(parseCatalog) : []
     };
   }
@@ -666,6 +677,29 @@
       return "";
     return line.slice(0, marker.index).trim().replace(/\s+/g, " ");
   }
+  function parseStreamSubtitles(value) {
+    if (!Array.isArray(value))
+      return [];
+    return value.flatMap((entry) => {
+      const item = getRecord3(entry);
+      const url = getString3(item?.url);
+      const lang = getString3(item?.lang);
+      if (!lang || !isSubtitleUrl(url))
+        return [];
+      return [{
+        url,
+        lang,
+        filename: getString3(item?.subtitleFileName) || getString3(item?.filename) || getString3(item?.name),
+        movieReleaseName: getString3(item?.movieReleaseName) || getString3(item?.release),
+        fps: (getPositiveNumber(item?.fpsMilli) || 0) / 1000 || getPositiveNumber(item?.fps) || 0,
+        season: getNonNegativeInteger(item?.season) || 0,
+        episode: getNonNegativeInteger(item?.episode) || 0
+      }];
+    });
+  }
+  function isSubtitleUrl(value) {
+    return /^https?:\/\/[^\s/?#@\\]+(?:[/?#][^\s\\]*)?$/i.test(value);
+  }
   function parsePlayableStreams(value) {
     const streams = getRecord3(value)?.streams;
     if (!Array.isArray(streams)) {
@@ -686,6 +720,7 @@
       const torrent = getRecord3(streamData?.torrent);
       const filename = getString3(behaviorHints?.filename) || getString3(streamData?.filename);
       const rawTitle = filename || providerTitle;
+      const subtitleTracks = parseStreamSubtitles(stream?.subtitles);
       const metadata = [name, providerTitle, description, filename].join(" ");
       const structuredCached = getBoolean(service?.cached) ?? getBoolean(streamData?.cached);
       const structuredSeeders = getNonNegativeInteger(torrent?.seeders) ?? getNonNegativeInteger(streamData?.seeders);
@@ -699,6 +734,7 @@
         size: structuredSize || metadata.match(/(?:💾\s*)?([\d.]+\s*[KMGT]B)\b/i)?.[1] || "",
         audioLanguages: parseAudioLanguages(metadata),
         subtitleLanguages: parseSubtitleLanguages(stream?.subtitles),
+        ...subtitleTracks.length ? { subtitleTracks } : {},
         cached: structuredCached ?? parseCacheStatus(metadata),
         seeders: structuredSeeders ?? parseSeeders(metadata),
         showTitle: parseReleaseShowTitle(description)
@@ -1660,9 +1696,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.7.2",
+    version: "2.8.0",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 29,
+    ghVersion: 30,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
