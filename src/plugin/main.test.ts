@@ -28,6 +28,8 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     ]);
     const requests: Array<{ url: string; answer: (data: unknown, statusCode?: number, rejects?: boolean) => void }> = [];
     const notices: string[] = [];
+    const loads: string[][] = [];
+    const wakes = { count: 0 };
     const subtitleCommands: string[][] = [];
     const tracks = new Map<string, string>();
     let nextId = 10;
@@ -96,7 +98,8 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
                         record(command);
                     }
                     if (command === "sub-remove") tracks.delete(args[0]);
-                    if (command === "loadfile") properties.set("path", args[0]);
+                    if (command === "loadfile") { properties.set("path", args[0]); loads.push(args); }
+                    if (command === "script-message") wakes.count++;
                 }
             },
             sidebar: {
@@ -131,7 +134,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         }
     });
     return {
-        notices, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
+        notices, loads, wakes, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
         advance: (ms: number) => { now += ms; },
         pointer: (kind: string, x: number, y: number) => {
             let handled = false;
@@ -522,6 +525,139 @@ test("one addon that never answers cannot hold Next Episode", async () => {
     p.advance(10_000);
     moveTo(p, 3594);
     expect(p.properties.get("path")).toBe("https://media.example/next.mkv");
+});
+
+/** What IINA reports once a link dies: mpv leaps to the end, but nothing past `read` ever arrived. */
+function linkDies(p: ReturnType<typeof player>, position: number, read = position) {
+    p.properties.set("time-pos", position);
+    p.properties.set("eof-reached", true);
+    p.properties.set("demuxer-cache-time", read);
+    p.properties.set("percent-pos", position / 36);
+    p.properties.set("pause", true);
+    p.emit("mpv.time-pos.changed");
+    p.emit("mpv.pause.changed");
+}
+
+const release = (name: string, episode = "01") => ({
+    url: `https://media.example/${name}.mkv`, title: name,
+    behaviorHints: { filename: `Example.S01E${episode}.1080p.${name}.mkv` }
+});
+
+/** An hour-long episode playing the GROUP release at 1000s. */
+function watching() {
+    const p = longEpisode();
+    p.play({ ...payload, releaseName: "Example.S01E01.1080p.GROUP.mkv" });
+    p.emit("mpv.file-loaded");
+    p.properties.set("demuxer-cache-time", 1100);
+    moveTo(p, 1000);
+    return p;
+}
+
+const progress = (p: ReturnType<typeof player>) =>
+    (p.preferences.get("watchHistory") as Array<{ progress: number; watched: boolean }>)[0];
+
+test("a dead link is replaced with a new one for the same file, where playback stopped", async () => {
+    const p = watching();
+    p.properties.set("aid", "2");
+    p.properties.set("sid", "3");
+    const loads = p.loads.length;
+    linkDies(p, 1100);
+    await p.answer("manifest.json", manifest);
+    const calls = p.calls.length;
+    await p.answer("/stream/", { streams: [release("OTHER"), release("GROUP")] });
+    // The reply arrives off IINA's main queue: it may only ask mpv for an event.
+    expect(p.calls.length).toBe(calls);
+    expect(p.loads.length).toBe(loads);
+    expect(p.wakes.count).toBeGreaterThan(0);
+    p.emit("mpv.client-message");
+    expect(p.loads.length).toBe(loads + 1);
+    expect(p.loads.at(-1)?.[0]).toBe("https://media.example/GROUP.mkv");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1100,aid=2,sid=3,force-media-title=");
+    expect(p.properties.get("pause")).toBe(false);
+});
+
+test("jumping on a dead link never marks the episode watched", async () => {
+    const p = watching();
+    linkDies(p, 3600, 1100);
+    expect(p.view.content).not.toContain("Next Episode");
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1000,");
+    expect(progress(p).watched).toBe(false);
+    expect(progress(p).progress).toBeCloseTo(1000 / 36, 1);
+});
+
+test("a viewer who had paused stays paused on the new link", async () => {
+    const p = watching();
+    p.properties.set("pause", true);
+    p.emit("mpv.pause.changed");
+    linkDies(p, 3600, 1100);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1000,");
+    p.properties.set("eof-reached", false);
+    p.emit("mpv.file-loaded");
+    // IINA starts every file it loads, whatever the pause state was.
+    p.properties.set("pause", false);
+    p.emit("mpv.pause.changed");
+    p.emit("mpv.playback-restart");
+    expect(p.properties.get("pause")).toBe(true);
+    // Only that once: pressing play afterwards is the viewer's.
+    p.properties.set("pause", false);
+    p.emit("mpv.playback-restart");
+    expect(p.properties.get("pause")).toBe(false);
+});
+
+test("the real end of an episode is still its end", () => {
+    const p = watching();
+    const loads = p.loads.length;
+    moveTo(p, 3598);
+    linkDies(p, 3600);
+    expect(p.loads.length).toBe(loads);
+    expect(progress(p).watched).toBe(true);
+});
+
+test("going back to buffered video cancels the replacement", async () => {
+    const p = watching();
+    const loads = p.loads.length;
+    linkDies(p, 3600, 1100);
+    await p.answer("manifest.json", manifest);
+    p.properties.set("eof-reached", false);
+    p.properties.set("pause", false);
+    moveTo(p, 1050);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    expect(p.loads.length).toBe(loads);
+});
+
+test("a stream that stops again at the same spot is handed to the viewer, not reloaded forever", async () => {
+    const p = watching();
+    linkDies(p, 1100);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    p.properties.set("eof-reached", false);
+    p.emit("mpv.file-loaded");
+    moveTo(p, 1100);
+    const loads = p.loads.length;
+    const shows = p.sidebar.shows;
+    linkDies(p, 1101);
+    expect(p.sidebar.shows).toBe(shows + 1);
+    expect(p.sidebarPosts.at(-1)?.name).toBe(MESSAGE_NAMES.ShowNextEpisode);
+    expect(p.loads.length).toBe(loads);
+});
+
+test("a dead link with no replacement opens the episode's own stream list", async () => {
+    const p = watching();
+    linkDies(p, 1100);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [] });
+    const shows = p.sidebar.shows;
+    p.emit("mpv.client-message");
+    expect(p.sidebar.shows).toBe(shows + 1);
+    expect((p.sidebarPosts.at(-1)?.data as { episode: { episode: number } }).episode.episode).toBe(1);
 });
 
 test("Skip Outro lands on the scene after the credits, where Next Episode takes over", async () => {

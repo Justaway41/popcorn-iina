@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import {
     isCurrentRequest,
     isPrefetchFresh,
+    isShortOfEnd,
     shouldSendWatchedStop,
     shouldOfferNextEpisode,
     shouldSaveProgress
@@ -36,4 +37,13 @@ test("treats a prefetch older than its budget as stale", () => {
     expect(isPrefetchFresh(0, 10 * 60_000, 10 * 60_000)).toBe(false);
     expect(isPrefetchFresh(0, 20 * 60_000, 10 * 60_000)).toBe(false);
     expect(isPrefetchFresh(Number.NaN, 0, 10 * 60_000)).toBe(false);
+});
+
+test("a stream that stopped well before its end is told apart from a finished one", () => {
+    // Measured in IINA 1.5.2 on a 1500s file.
+    expect(isShortOfEnd(307.9, 1500)).toBe(true);
+    expect(isShortOfEnd(1499.9, 1500)).toBe(false);
+    // Jumping past the end of a good file leaves nothing read, which says nothing either way.
+    expect(isShortOfEnd(0, 1500)).toBe(false);
+    expect(isShortOfEnd(100, 0)).toBe(false);
 });

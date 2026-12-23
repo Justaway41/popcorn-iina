@@ -55,6 +55,7 @@ import {
 import {
     isCurrentRequest,
     isPrefetchFresh,
+    isShortOfEnd,
     shouldOfferNextEpisode,
     shouldSaveProgress,
     shouldSendWatchedStop
@@ -148,6 +149,23 @@ const PREFETCH_FRESH_MS = 30 * 60_000;
 const PREFETCH_LEAD_SEC = 120;
 /** How long a press waits for every addon before settling for what has arrived. */
 const NEXT_REQUEST_WAIT_MS = 10_000;
+/** The playing stream stopped before its end; a replacement is on its way or was not found. */
+interface DeadStream {
+    position: number;
+    paused: boolean;
+    streams: PlayableStream[];
+    loaded: boolean;
+    settled: boolean;
+}
+let deadStream: DeadStream | null = null;
+/** Where playback last really was. Not a jump's target: mpv only reports back once it has failed. */
+let lastPosition: number | null = null;
+let lastPaused = false;
+/** Where the last replacement resumed; stopping there again means a new link does not help. */
+let reopenedAt: number | null = null;
+let pauseWhenReopened = false;
+const REOPEN_PROGRESS_SEC = 10;
+const REOPEN_EVENT = "popcorn-stream-ready";
 const addonManifests = new Map<string, Promise<AddonManifest>>();
 
 function setPlayerUIHidden(hidden: boolean): void {
@@ -220,7 +238,13 @@ function updatePlaybackMonitoring(): void {
     }
 }
 
-function savePlaybackProgress(percent = mpv.getNumber("percent-pos")): void {
+/** How far playback really got: mpv reports 100% once it gives up on a dead link. */
+function playbackPercent(): number {
+    if (!deadStream) return mpv.getNumber("percent-pos");
+    return (deadStream.position / mpv.getNumber("duration")) * 100;
+}
+
+function savePlaybackProgress(percent = playbackPercent()): void {
     const context = activePlaybackContext;
     if (!context || !Number.isFinite(percent)) return;
     const storedHistory = parseWatchHistory(preferences.get("watchHistory"));
@@ -275,7 +299,7 @@ async function resolveActiveCour(revision: number): Promise<AnimeCourEpisode | n
 function checkpointPlayback(forceStop = false): void {
     const context = activePlaybackContext;
     if (!context) return;
-    const percent = forceStop ? 100 : mpv.getNumber("percent-pos");
+    const percent = forceStop ? 100 : playbackPercent();
     if (!Number.isFinite(percent)) return;
     savePlaybackProgress(percent);
     sendScrobble(
@@ -316,6 +340,11 @@ function restorePlayerOptions(): void {
 }
 
 function playItem(payload: PlayItemPayload): void {
+    startStream(payload);
+}
+
+/** `reopen` carries on with the same playback from a new link instead of starting another one. */
+function startStream(payload: PlayItemPayload, reopen: { options: string[]; paused: boolean } | null = null): void {
     const url = String(payload?.url || "");
     if (!isHttpUrl(url)) {
         utils.ask("Popcorn can only play direct http:// or https:// streams.");
@@ -332,7 +361,7 @@ function playItem(payload: PlayItemPayload): void {
     activeStreamUrl = url;
     activeStreamRelease = String(payload?.releaseName || "");
     activeSubtitleTracks = payload.subtitleTracks;
-    scrobbleStopSent = false;
+    if (!reopen) scrobbleStopSent = false;
     pendingResumePercent = typeof payload.resumePercent === "number" &&
         Number.isFinite(payload.resumePercent) &&
         payload.resumePercent >= 0 &&
@@ -344,7 +373,14 @@ function playItem(payload: PlayItemPayload): void {
     clearIntro();
     core.osd("Loading stream...");
     try {
-        mpv.command("loadfile", [url, "replace", "-1", `force-media-title=${title}`]);
+        const options = [...(reopen?.options ?? []), `force-media-title=${title}`];
+        mpv.command("loadfile", [url, "replace", "-1", options.join(",")]);
+        pauseWhenReopened = reopen?.paused === true;
+        // mpv paused itself when the old link ran out.
+        if (reopen && !reopen.paused) mpv.set("pause", false);
+        reopenedAt = reopen && deadStream ? deadStream.position : null;
+        deadStream = null;
+        lastPosition = null;
     } catch (error) {
         // The old file is still playing, so hand state back or progress and
         // scrobbles would be recorded under the item we just failed to load.
@@ -385,13 +421,14 @@ function handleEndFile(): void {
     stopPlaybackMonitoring();
     clearIntro();
     const offerNextEpisode = shouldOfferNextEpisode(isReplacingPlayback, reachedNaturalEof);
-    const naturalEof = reachedNaturalEof;
+    const naturalEof = reachedNaturalEof && !deadStream;
     reachedNaturalEof = false;
     if (isReplacingPlayback) {
         return;
     }
 
     checkpointPlayback(naturalEof);
+    deadStream = null;
     const context = activePlaybackContext;
     activePlaybackContext = null;
     activeStreamUrl = "";
@@ -574,6 +611,106 @@ function updateNextEpisode(): void {
 }
 
 /**
+ * Runs on player events; true while the stream is dead, when nothing mpv reports can be believed.
+ * A link that expires or is cut off reads as the end of the file: playback pauses mid-episode, or
+ * a jump lands on the last second and counts the episode as watched.
+ */
+function updateDeadStream(): boolean {
+    const context = activePlaybackContext;
+    if (!context || isReplacingPlayback) return false;
+    // The position is read first: once the flag is up it may already be the end of the file.
+    const position = mpv.getNumber("time-pos");
+    const duration = mpv.getNumber("duration");
+    const ended = mpv.getFlag("eof-reached");
+    // Playback that ran dry stays put, and may do so before a single update; a jump goes to the end.
+    if (!ended || (!deadStream && isShortOfEnd(position, duration))) lastPosition = position;
+    if (!ended) {
+        lastPaused = mpv.getFlag("pause");
+        // Still running, or the viewer went back to a part that was already read.
+        deadStream = null;
+        return false;
+    }
+    if (deadStream) return true;
+    if (lastPosition === null || !isShortOfEnd(mpv.getNumber("demuxer-cache-time"), duration)) return false;
+
+    deadStream = { position: lastPosition, paused: lastPaused, streams: [], loaded: false, settled: false };
+    overlayAction = null;
+    applyOverlayState();
+    savePlaybackProgress();
+    if (reopenedAt !== null && Math.abs(lastPosition - reopenedAt) < REOPEN_PROGRESS_SEC) {
+        offerOtherStreams(deadStream, context);
+    } else {
+        core.osd("Stream stopped. Getting a new link...");
+        void loadReplacement(deadStream, context);
+    }
+    return true;
+}
+
+/**
+ * Asks the addons again rather than reopening the old address: after a day or so one of those
+ * plays a short "expired" clip instead of failing.
+ */
+async function loadReplacement(dead: DeadStream, context: PlaybackContext): Promise<void> {
+    // Nothing plays, so no player event is due, and this reply arrives off IINA's main queue where
+    // the overlay must not be touched. mpv sends the message back as an event on the right one.
+    const store = (streams: PlayableStream[], loaded: boolean): void => {
+        dead.streams = streams;
+        dead.loaded = loaded;
+        if (dead === deadStream) mpv.command("script-message", [REOPEN_EVENT]);
+    };
+    try {
+        const id = historyContextId(context);
+        store(await loadStreams(context, id, (streams) => store(streams, false)), true);
+    } catch (error) {
+        logDebug("Popcorn: Replacement link failed:", formatError(error));
+        store([], true);
+    }
+}
+
+function reopenDeadStream(): void {
+    const dead = deadStream;
+    const context = activePlaybackContext;
+    if (!dead || dead.settled || !context || isReplacingPlayback) return;
+    const same = dead.streams.filter((stream) => stream.rawTitle === activeStreamRelease);
+    const exact = same.find((stream) => stream.cached === true) ?? same[0];
+    // Another version is second best, so every addon gets to answer first.
+    if (!exact && !dead.loaded) return;
+    const stream = exact ?? pickNextStream(context, dead.streams);
+    if (!stream) {
+        offerOtherStreams(dead, context);
+        return;
+    }
+    dead.settled = true;
+    startStream({
+        url: stream.url,
+        releaseName: stream.rawTitle,
+        ...(stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {}),
+        title: mpv.getString("media-title") || context.media.name,
+        playbackContext: { ...context, resolution: stream.resolution }
+    }, {
+        // Track numbers only mean the same thing in the same file.
+        options: [`start=${dead.position}`, ...(exact ? selectedTracks() : [])],
+        paused: dead.paused
+    });
+}
+
+/** The viewer's audio and subtitle choice, leaving out subtitles that are not part of the file. */
+function selectedTracks(): string[] {
+    const external = mpv.getFlag("current-tracks/sub/external");
+    return ["aid", ...(external ? [] : ["sid"])].flatMap((name) => {
+        const value = mpv.getString(name) || "";
+        return /^(\d+|no)$/.test(value) ? [`${name}=${value}`] : [];
+    });
+}
+
+function offerOtherStreams(dead: DeadStream, context: PlaybackContext): void {
+    dead.settled = true;
+    core.osd("This stream stopped. Pick another one.");
+    if (context.episode) openEpisodeList(context, context.episode);
+    else showSidebar();
+}
+
+/**
  * Activating a mode clears the overlay, which discards any message handler registered before it.
  * So the mode is activated exactly once and the handler registered immediately afterwards; later
  * updates only replace content. Initialize from `window-loaded`, never an HTTP continuation:
@@ -634,6 +771,7 @@ function updateSubtitles(): void {
 }
 
 function handleTimePositionChanged(): void {
+    if (updateDeadStream()) return;
     updateSubtitles();
     updateNextEpisode();
     updateIntroOverlay();
@@ -839,6 +977,23 @@ function playingTrackLanguage(track: "audio" | "sub"): string {
     }
 }
 
+/** Every enabled addon's streams for an episode or film, reported as they arrive. */
+async function loadStreams(
+    context: PlaybackContext,
+    id: string,
+    onProgress: (streams: PlayableStream[]) => void
+): Promise<PlayableStream[]> {
+    const result = await loadEnabledAddonStreams(
+        parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")),
+        loadAddonManifest,
+        async (addon) => parsePlayableStreams(await json.getJson(
+            buildStremioStreamUrl(addon.manifestUrl, context.media.type, id)
+        )),
+        { onProgress: (partial) => onProgress(partial.streams) }
+    );
+    return result.streams;
+}
+
 async function prefetchNextEpisode(revision: number): Promise<void> {
     const context = activePlaybackContext;
     const next = nextEpisode;
@@ -855,15 +1010,7 @@ async function prefetchNextEpisode(revision: number): Promise<void> {
     };
 
     try {
-        const result = await loadEnabledAddonStreams(
-            parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")),
-            loadAddonManifest,
-            async (addon) => parsePlayableStreams(await json.getJson(
-                buildStremioStreamUrl(addon.manifestUrl, context.media.type, next.id)
-            )),
-            { onProgress: (partial) => store(partial.streams) }
-        );
-        store(result.streams);
+        store(await loadStreams(context, next.id, store));
     } catch (error) {
         logDebug("Popcorn: Next episode prefetch failed:", formatError(error));
     } finally {
@@ -1144,6 +1291,8 @@ event.on("mpv.file-loaded", () => {
     const path = mpv.getString("path") || "";
     isReplacingPlayback = false;
     reachedNaturalEof = false;
+    deadStream = null;
+    lastPosition = null;
     if (path.includes(SPLASH_URL_MARKER)) {
         clearIntro();
         stopPlaybackMonitoring();
@@ -1190,7 +1339,7 @@ event.on("mpv.file-loaded", () => {
 });
 
 event.on("mpv.pause.changed", () => {
-    if (isReplacingPlayback) return;
+    if (isReplacingPlayback || updateDeadStream()) return;
     updateSubtitles();
     updateNextEpisode();
     updateIntroOverlay();
@@ -1201,11 +1350,19 @@ event.on("mpv.eof-reached.changed", () => {
     if (mpv.getFlag("eof-reached")) reachedNaturalEof = true;
 });
 event.on("mpv.time-pos.changed", handleTimePositionChanged);
+event.on("mpv.client-message", reopenDeadStream);
+event.on("mpv.playback-restart", () => {
+    // IINA starts every file it loads, just after `file-loaded`.
+    if (!pauseWhenReopened || isReplacingPlayback) return;
+    pauseWhenReopened = false;
+    mpv.set("pause", true);
+});
 event.on("mpv.end-file", handleEndFile);
 event.on("iina.window-will-close", () => {
     stopPlaybackMonitoring();
     clearIntro();
     checkpointPlayback();
+    deadStream = null;
     windowReady = false;
     sidebarVisible = false;
     searchFocused = false;

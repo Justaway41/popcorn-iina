@@ -26,3 +26,14 @@ export function shouldSendWatchedStop(progress: number, stopSent: boolean): bool
 export function isPrefetchFresh(prefetchedAtMs: number, nowMs: number, maxAgeMs: number): boolean {
     return Number.isFinite(prefetchedAtMs) && nowMs - prefetchedAtMs >= 0 && nowMs - prefetchedAtMs < maxAgeMs;
 }
+
+/** How much of the ending may be unread before a stopped stream counts as broken off. */
+const UNREAD_ENDING_SEC = 30;
+
+/**
+ * Whether `seconds` falls short of the end of the file. When a link dies mpv reports the end of the
+ * file, as it does after the last frame, and even moves there; only what was read tells them apart.
+ */
+export function isShortOfEnd(seconds: number, duration: number): boolean {
+    return seconds > 0 && Number.isFinite(duration) && duration - seconds > UNREAD_ENDING_SEC;
+}

@@ -1338,6 +1338,10 @@
   function isPrefetchFresh(prefetchedAtMs, nowMs, maxAgeMs) {
     return Number.isFinite(prefetchedAtMs) && nowMs - prefetchedAtMs >= 0 && nowMs - prefetchedAtMs < maxAgeMs;
   }
+  var UNREAD_ENDING_SEC = 30;
+  function isShortOfEnd(seconds, duration) {
+    return seconds > 0 && Number.isFinite(duration) && duration - seconds > UNREAD_ENDING_SEC;
+  }
 
   // src/shared/errors.ts
   function describeRejection(error) {
@@ -3569,6 +3573,13 @@
   var PREFETCH_FRESH_MS = 30 * 60000;
   var PREFETCH_LEAD_SEC = 120;
   var NEXT_REQUEST_WAIT_MS = 1e4;
+  var deadStream = null;
+  var lastPosition = null;
+  var lastPaused = false;
+  var reopenedAt = null;
+  var pauseWhenReopened = false;
+  var REOPEN_PROGRESS_SEC = 10;
+  var REOPEN_EVENT = "popcorn-stream-ready";
   var addonManifests = new Map;
   function setPlayerUIHidden(hidden) {
     const label = global.getLabel();
@@ -3637,7 +3648,12 @@
       savePlaybackProgress();
     }
   }
-  function savePlaybackProgress(percent = mpv.getNumber("percent-pos")) {
+  function playbackPercent() {
+    if (!deadStream)
+      return mpv.getNumber("percent-pos");
+    return deadStream.position / mpv.getNumber("duration") * 100;
+  }
+  function savePlaybackProgress(percent = playbackPercent()) {
     const context = activePlaybackContext;
     if (!context || !Number.isFinite(percent))
       return;
@@ -3679,7 +3695,7 @@
     const context = activePlaybackContext;
     if (!context)
       return;
-    const percent = forceStop ? 100 : mpv.getNumber("percent-pos");
+    const percent = forceStop ? 100 : playbackPercent();
     if (!Number.isFinite(percent))
       return;
     savePlaybackProgress(percent);
@@ -3716,6 +3732,9 @@
     }
   }
   function playItem(payload) {
+    startStream(payload);
+  }
+  function startStream(payload, reopen = null) {
     const url = String(payload?.url || "");
     if (!isHttpUrl2(url)) {
       utils.ask("Popcorn can only play direct http:// or https:// streams.");
@@ -3732,14 +3751,22 @@
     activeStreamUrl = url;
     activeStreamRelease = String(payload?.releaseName || "");
     activeSubtitleTracks = payload.subtitleTracks;
-    scrobbleStopSent = false;
+    if (!reopen)
+      scrobbleStopSent = false;
     pendingResumePercent = typeof payload.resumePercent === "number" && Number.isFinite(payload.resumePercent) && payload.resumePercent >= 0 && payload.resumePercent <= 100 ? payload.resumePercent : null;
     isReplacingPlayback = true;
     reachedNaturalEof = false;
     clearIntro();
     core.osd("Loading stream...");
     try {
-      mpv.command("loadfile", [url, "replace", "-1", `force-media-title=${title}`]);
+      const options = [...reopen?.options ?? [], `force-media-title=${title}`];
+      mpv.command("loadfile", [url, "replace", "-1", options.join(",")]);
+      pauseWhenReopened = reopen?.paused === true;
+      if (reopen && !reopen.paused)
+        mpv.set("pause", false);
+      reopenedAt = reopen && deadStream ? deadStream.position : null;
+      deadStream = null;
+      lastPosition = null;
     } catch (error) {
       activePlaybackContext = previousContext;
       activeStreamUrl = previousStreamUrl;
@@ -3768,12 +3795,13 @@
     stopPlaybackMonitoring();
     clearIntro();
     const offerNextEpisode = shouldOfferNextEpisode(isReplacingPlayback, reachedNaturalEof);
-    const naturalEof = reachedNaturalEof;
+    const naturalEof = reachedNaturalEof && !deadStream;
     reachedNaturalEof = false;
     if (isReplacingPlayback) {
       return;
     }
     checkpointPlayback(naturalEof);
+    deadStream = null;
     const context = activePlaybackContext;
     activePlaybackContext = null;
     activeStreamUrl = "";
@@ -3917,6 +3945,92 @@
       prefetchNextEpisode(playbackRevision);
     }
   }
+  function updateDeadStream() {
+    const context = activePlaybackContext;
+    if (!context || isReplacingPlayback)
+      return false;
+    const position = mpv.getNumber("time-pos");
+    const duration = mpv.getNumber("duration");
+    const ended = mpv.getFlag("eof-reached");
+    if (!ended || !deadStream && isShortOfEnd(position, duration))
+      lastPosition = position;
+    if (!ended) {
+      lastPaused = mpv.getFlag("pause");
+      deadStream = null;
+      return false;
+    }
+    if (deadStream)
+      return true;
+    if (lastPosition === null || !isShortOfEnd(mpv.getNumber("demuxer-cache-time"), duration))
+      return false;
+    deadStream = { position: lastPosition, paused: lastPaused, streams: [], loaded: false, settled: false };
+    overlayAction = null;
+    applyOverlayState();
+    savePlaybackProgress();
+    if (reopenedAt !== null && Math.abs(lastPosition - reopenedAt) < REOPEN_PROGRESS_SEC) {
+      offerOtherStreams(deadStream, context);
+    } else {
+      core.osd("Stream stopped. Getting a new link...");
+      loadReplacement(deadStream, context);
+    }
+    return true;
+  }
+  async function loadReplacement(dead, context) {
+    const store = (streams, loaded) => {
+      dead.streams = streams;
+      dead.loaded = loaded;
+      if (dead === deadStream)
+        mpv.command("script-message", [REOPEN_EVENT]);
+    };
+    try {
+      const id = historyContextId(context);
+      store(await loadStreams(context, id, (streams) => store(streams, false)), true);
+    } catch (error) {
+      logDebug("Popcorn: Replacement link failed:", formatError(error));
+      store([], true);
+    }
+  }
+  function reopenDeadStream() {
+    const dead = deadStream;
+    const context = activePlaybackContext;
+    if (!dead || dead.settled || !context || isReplacingPlayback)
+      return;
+    const same = dead.streams.filter((stream2) => stream2.rawTitle === activeStreamRelease);
+    const exact = same.find((stream2) => stream2.cached === true) ?? same[0];
+    if (!exact && !dead.loaded)
+      return;
+    const stream = exact ?? pickNextStream(context, dead.streams);
+    if (!stream) {
+      offerOtherStreams(dead, context);
+      return;
+    }
+    dead.settled = true;
+    startStream({
+      url: stream.url,
+      releaseName: stream.rawTitle,
+      ...stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {},
+      title: mpv.getString("media-title") || context.media.name,
+      playbackContext: { ...context, resolution: stream.resolution }
+    }, {
+      options: [`start=${dead.position}`, ...exact ? selectedTracks() : []],
+      paused: dead.paused
+    });
+  }
+  function selectedTracks() {
+    const external = mpv.getFlag("current-tracks/sub/external");
+    return ["aid", ...external ? [] : ["sid"]].flatMap((name) => {
+      const value = mpv.getString(name) || "";
+      return /^(\d+|no)$/.test(value) ? [`${name}=${value}`] : [];
+    });
+  }
+  function offerOtherStreams(dead, context) {
+    dead.settled = true;
+    core.osd("This stream stopped. Pick another one.");
+    if (context.episode)
+      openEpisodeList(context, context.episode);
+    else
+      showSidebar();
+  }
   function ensureOverlayInitialized() {
     if (overlayHandlerRegistered)
       return;
@@ -3968,6 +4082,8 @@
     }
   }
   function handleTimePositionChanged() {
+    if (updateDeadStream())
+      return;
     updateSubtitles();
     updateNextEpisode();
     updateIntroOverlay();
@@ -4102,6 +4218,10 @@
       return "";
     }
   }
+  async function loadStreams(context, id, onProgress) {
+    const result = await loadEnabledAddonStreams(parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")), loadAddonManifest, async (addon) => parsePlayableStreams(await json.getJson(buildStremioStreamUrl(addon.manifestUrl, context.media.type, id))), { onProgress: (partial) => onProgress(partial.streams) });
+    return result.streams;
+  }
   async function prefetchNextEpisode(revision) {
     const context = activePlaybackContext;
     const next = nextEpisode;
@@ -4119,8 +4239,7 @@
       prefetchedNextEpisodeAt = Date.now();
     };
     try {
-      const result = await loadEnabledAddonStreams(parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")), loadAddonManifest, async (addon) => parsePlayableStreams(await json.getJson(buildStremioStreamUrl(addon.manifestUrl, context.media.type, next.id))), { onProgress: (partial) => store(partial.streams) });
-      store(result.streams);
+      store(await loadStreams(context, next.id, store));
     } catch (error) {
       logDebug("Popcorn: Next episode prefetch failed:", formatError(error));
     } finally {
@@ -4304,6 +4423,8 @@
     const path = mpv.getString("path") || "";
     isReplacingPlayback = false;
     reachedNaturalEof = false;
+    deadStream = null;
+    lastPosition = null;
     if (path.includes(SPLASH_URL_MARKER)) {
       clearIntro();
       stopPlaybackMonitoring();
@@ -4344,7 +4465,7 @@
     }
   });
   event.on("mpv.pause.changed", () => {
-    if (isReplacingPlayback)
+    if (isReplacingPlayback || updateDeadStream())
       return;
     updateSubtitles();
     updateNextEpisode();
@@ -4359,11 +4480,19 @@
       reachedNaturalEof = true;
   });
   event.on("mpv.time-pos.changed", handleTimePositionChanged);
+  event.on("mpv.client-message", reopenDeadStream);
+  event.on("mpv.playback-restart", () => {
+    if (!pauseWhenReopened || isReplacingPlayback)
+      return;
+    pauseWhenReopened = false;
+    mpv.set("pause", true);
+  });
   event.on("mpv.end-file", handleEndFile);
   event.on("iina.window-will-close", () => {
     stopPlaybackMonitoring();
     clearIntro();
     checkpointPlayback();
+    deadStream = null;
     windowReady = false;
     sidebarVisible = false;
     searchFocused = false;

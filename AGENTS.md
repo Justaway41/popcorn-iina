@@ -252,6 +252,20 @@ timeout clears a start that never completes. URLs remain in memory, never in DOM
 
 The next link is fetched when playback comes within `PREFETCH_LEAD_SEC` (120s) of the credits or the tail (`isNearEnd`), never when the episode starts: debrid links expire, and one fetched at the start was past `PREFETCH_FRESH_MS` (30 min) by the end of any longer episode, so Next Episode never played on hour-long shows. `updateNextEpisode` drives it from time-pos/pause events. The button is offered whenever a next episode exists; a press without a fresh link sets `nextRequestedAt`, fetches, and resumes if paused, because the reply may only be acted on from a player event. It waits for every addon up to `NEXT_REQUEST_WAIT_MS` (10s), then plays the best stream that has arrived, or opens the sidebar on the next episode's list when none has.
 
+**A link that dies mid-episode** (expired or cut off) looks like the end of the file: IINA pauses, or a
+jump lands on the last second, which used to mark the episode watched. `updateDeadStream` tells them
+apart by `demuxer-cache-time`, which stays where reading stopped (`isShortOfEnd`), and holds back
+progress, scrobbles and overlay while it lasts. `loadReplacement` asks the addons again - an old
+address must not be reopened, since after a day or so one plays a short "expired" clip - and picks the
+same release name, else the closest one. The reply only sends mpv a `script-message`; the resulting
+`client-message` event is on IINA's main queue, where `reopenDeadStream` loads it with `start=` and the
+same tracks. IINA unpauses every file it loads, so a paused viewer is paused again on
+`playback-restart`. Stopping at the same spot twice, or finding nothing, opens the episode's list.
+After a jump it resumes from before it: mpv never reports the target. Needs IINA's default of keeping
+the window open at the end of a file. IINA 1.5.2 passed 22 of 22 checks against a local server with
+links expired on demand, and a real stream cut mid-play recovered through its addon with its tracks.
+`mpv.eof-reached.changed` never fired in those runs; read the flag from another event instead.
+
 ### Skip segments and next episode
 
 `src/plugin/intro.ts` owns the interval logic; `resolvePlaybackIntervals` in `src/plugin/main.ts`
