@@ -31,7 +31,7 @@ Before finishing a change:
 
 ## Project Scope
 
-Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.8.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
+Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.9.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
 
 Supported behavior:
 
@@ -639,7 +639,11 @@ git var GIT_COMMITTER_IDENT
 
 ## Current Working State
 
-The `2.8.0` release raises `ghVersion` to 30 and adds automatic subtitle downloads, timing
+The `2.9.0` release raises `ghVersion` to 31 and adds TheIntroDB, Skip Outro before a closing scene,
+a next-episode link fetched near the end, and replacement of a link that dies while watching. All are
+described in their runtime-flow sections above.
+
+The `2.8.0` release raised `ghVersion` to 30 and added automatic subtitle downloads, timing
 alignment and safer overlay input. The identifier stays unchanged to preserve settings.
 Install only one copy of Popcorn at a time.
 IINA 1.5.2 verified English alignment on the actual Doctor X S01E01 stream at the opening,
