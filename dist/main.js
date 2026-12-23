@@ -1258,9 +1258,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.9.0",
+    version: "2.9.1",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 31,
+    ghVersion: 32,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
@@ -1310,6 +1310,7 @@
   var PLAYBACK_TICK_INTERVAL_MS = 1000;
   var PROGRESS_SAVE_INTERVAL_MS = 30000;
   var HISTORY_SYNC_INTERVAL_MS = 300000;
+  var HISTORY_SYNC_RETRY_MS = 30000;
   var SLEEP_CAFFEINATE_TIMEOUT_SEC = 30;
   var SLEEP_REFRESH_INTERVAL_SEC = 20;
   var PLUGINS_DIR = "~/Library/Application Support/com.colliderli.iina/plugins";
@@ -3591,6 +3592,7 @@
   function showSidebar() {
     sidebar.show();
     sidebarVisible = true;
+    syncRemoteHistory();
   }
   function showSidebarWithDelay() {
     setTimeout(showSidebar, SHOW_SIDEBAR_DELAY_MS);
@@ -4349,6 +4351,9 @@
       ]);
     }).catch((error) => logDebug(`History sync failed: ${formatError(error)}`)).then(() => {
       historySyncInFlight = false;
+      if (parseSimklState(preferences.get("simkl")).lastError) {
+        lastHistorySyncAt = Date.now() - HISTORY_SYNC_INTERVAL_MS + HISTORY_SYNC_RETRY_MS;
+      }
     });
   }
   function markPopcornWindowOpen(open) {
@@ -4418,6 +4423,10 @@
       pendingShowSidebar = false;
       showSidebarWithDelay();
     }
+  });
+  event.on("iina.window-main.changed", () => {
+    if (windowReady)
+      syncRemoteHistory();
   });
   event.on("mpv.file-loaded", () => {
     const path = mpv.getString("path") || "";

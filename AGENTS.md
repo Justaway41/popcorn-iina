@@ -31,7 +31,7 @@ Before finishing a change:
 
 ## Project Scope
 
-Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.9.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
+Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.9.1`) for discovering media and playing direct streams supplied by configured Stremio addons.
 
 Supported behavior:
 
@@ -510,6 +510,13 @@ A cour that no route can place is left out rather than guessed at. New chain loo
 per sync by `MAX_CHAIN_LOOKUPS_PER_PASS`, since AniList allows 90 requests a minute and a first
 run would otherwise walk the whole history at once.
 
+`syncRemoteHistory` runs at window load, when the sidebar opens, on `iina.window-main.changed`, and
+on `RequestConfiguration` (searches and stream lists), at most every `HISTORY_SYNC_INTERVAL_MS`, or
+`HISTORY_SYNC_RETRY_MS` after a failure. A pull usually ends after the home view is drawn, so
+`HistoryUpdated` must repaint Continue Watching there too: `refreshHomeStrip` replaces only the strip,
+and only when `homeStripKey` changed. Without it a finished sync stayed invisible until the view was
+left, which read as Simkl needing Sync Now. Checked in IINA 1.5.2 against faked Simkl replies.
+
 Simkl history sync keeps `/sync/activities` as its incremental gate and requests
 `/sync/all-items/?extended=full_anime_seasons&episode_watched_at=yes&include_all_episodes=yes`,
 adding `date_from` after the first successful pull. Each valid IMDb-backed show response replaces
@@ -639,7 +646,9 @@ git var GIT_COMMITTER_IDENT
 
 ## Current Working State
 
-The `2.9.0` release raises `ghVersion` to 31 and adds TheIntroDB, Skip Outro before a closing scene,
+The `2.9.1` release raises `ghVersion` to 32 and makes a finished Simkl sync show on the home screen.
+
+The `2.9.0` release raised `ghVersion` to 31 and added TheIntroDB, Skip Outro before a closing scene,
 a next-episode link fetched near the end, and replacement of a link that dies while watching. All are
 described in their runtime-flow sections above.
 

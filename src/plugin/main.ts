@@ -45,6 +45,7 @@ import { pickNextEpisodeStream } from "../shared/stream-choice";
 import { mergeWatchHistory, type TraktScrobbleAction } from "../shared/trakt";
 import {
     HISTORY_SYNC_INTERVAL_MS,
+    HISTORY_SYNC_RETRY_MS,
     PLAYBACK_TICK_INTERVAL_MS,
     POPCORN_PLAYER_LABEL,
     POPCORN_WINDOW_OPEN,
@@ -64,7 +65,7 @@ import { keepAwakeTick, startKeepAwake, stopKeepAwake } from "./sleep";
 import { createAnimeChainClient } from "./anime";
 import { createJsonClient, safeJson } from "./http";
 import { createIinaSimklClient } from "./simkl";
-import type { AnimeCourEpisode, SimklResumePoint, SimklUploadEpisode } from "../shared/simkl";
+import { parseSimklState, type AnimeCourEpisode, type SimklResumePoint, type SimklUploadEpisode } from "../shared/simkl";
 import { createIinaTraktClient } from "./trakt";
 import {
     buildTheIntroDbQueries,
@@ -179,6 +180,8 @@ function setPlayerUIHidden(hidden: boolean): void {
 function showSidebar(): void {
     sidebar.show();
     sidebarVisible = true;
+    // Being looked at again is when what another device watched matters.
+    syncRemoteHistory();
 }
 
 function showSidebarWithDelay(): void {
@@ -1199,6 +1202,9 @@ function syncRemoteHistory(): void {
         .catch((error) => logDebug(`History sync failed: ${formatError(error)}`))
         .then(() => {
             historySyncInFlight = false;
+            if (parseSimklState(preferences.get("simkl")).lastError) {
+                lastHistorySyncAt = Date.now() - HISTORY_SYNC_INTERVAL_MS + HISTORY_SYNC_RETRY_MS;
+            }
         });
 }
 
@@ -1286,6 +1292,9 @@ event.on("iina.window-loaded", () => {
         showSidebarWithDelay();
     }
 });
+
+// Returning to a window whose sidebar was left open.
+event.on("iina.window-main.changed", () => { if (windowReady) syncRemoteHistory(); });
 
 event.on("mpv.file-loaded", () => {
     const path = mpv.getString("path") || "";

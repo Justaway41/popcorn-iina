@@ -6,6 +6,8 @@ export const SPLASH_URL_MARKER = "assets/Popcorn";
 export const PLAYBACK_TICK_INTERVAL_MS = 1000;
 export const PROGRESS_SAVE_INTERVAL_MS = 30_000;
 export const HISTORY_SYNC_INTERVAL_MS = 300_000;
+/** After a failure, such as waking up before the network has: soon, but not on every event. */
+export const HISTORY_SYNC_RETRY_MS = 30_000;
 export const SLEEP_CAFFEINATE_TIMEOUT_SEC = 30;
 export const SLEEP_REFRESH_INTERVAL_SEC = 20;
 

@@ -30,6 +30,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     const notices: string[] = [];
     const loads: string[][] = [];
     const wakes = { count: 0 };
+    const toggle = { sidebar: noop as () => void };
     const subtitleCommands: string[][] = [];
     const tracks = new Map<string, string>();
     let nextId = 10;
@@ -75,7 +76,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
                 },
                 onMouseDrag: (_button: string, callback: (point: { x: number; y: number }) => boolean) => mouse.set("drag", callback)
             },
-            global: { getLabel: () => label, onMessage: noop },
+            global: { getLabel: () => label, onMessage: (_name: string, callback: () => void) => { toggle.sidebar = callback; } },
             core: { getChapters: () => chapters, osd: (message: string) => { notices.push(message); record("osd"); }, setUIVisibility: (hidden: boolean) => uiVisibility.push(hidden), window },
             mpv: {
                 getNumber: (key: string) => Number(properties.get(key) ?? 0),
@@ -136,6 +137,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     return {
         notices, loads, wakes, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
         advance: (ms: number) => { now += ms; },
+        openSidebar: () => onPlayer(() => toggle.sidebar()),
         pointer: (kind: string, x: number, y: number) => {
             let handled = false;
             onPlayer(() => { handled = mouse.get(kind)?.({ x, y }) ?? false; });
@@ -1159,4 +1161,51 @@ test("pending English uses only hidden reference cues and releases the slot on m
         expect(p.properties.get("secondary-sid")).toBe(change === "secondary" ? "4" : "no");
         expect(p.properties.get("secondary-sub-visibility")).toBe(true);
     }
+});
+
+/** A connected Simkl account whose first pull, at window load, found nothing new. */
+async function simklConnected() {
+    const p = player();
+    p.preferences.set("simkl", {
+        clientId: "id", accessToken: "token", lastActivityAt: "2026-12-01T00:00:00Z", fullPullVersion: 99
+    });
+    p.emit("iina.window-loaded");
+    await Bun.sleep(0);
+    await p.answer("/sync/activities", { all: "2026-12-01T00:00:00Z" });
+    await Bun.sleep(0);
+    return p;
+}
+
+test("coming back to Popcorn pulls what other devices watched, at most every five minutes", async () => {
+    for (const event of ["sidebar", "iina.window-main.changed"]) {
+        const p = await simklConnected();
+        const comeBack = async () => {
+            if (event === "sidebar") { p.openSidebar(); await Bun.sleep(320); }
+            else { p.emit(event); await Bun.sleep(0); }
+        };
+        p.advance(4 * 60_000);
+        await comeBack();
+        expect(asked(p, "/sync/activities")).toBe(false);
+        if (event === "sidebar") p.openSidebar();
+        p.advance(60_000);
+        await comeBack();
+        expect(asked(p, "/sync/activities")).toBe(true);
+    }
+});
+
+test("a pull that failed is tried again without waiting five minutes", async () => {
+    const p = await simklConnected();
+    p.advance(5 * 60_000);
+    p.emit("iina.window-main.changed");
+    await Bun.sleep(0);
+    await p.answer("/sync/activities", {}, 503);
+    await Bun.sleep(0);
+    p.advance(10_000);
+    p.emit("iina.window-main.changed");
+    await Bun.sleep(0);
+    expect(asked(p, "/sync/activities")).toBe(false);
+    p.advance(20_000);
+    p.emit("iina.window-main.changed");
+    await Bun.sleep(0);
+    expect(asked(p, "/sync/activities")).toBe(true);
 });

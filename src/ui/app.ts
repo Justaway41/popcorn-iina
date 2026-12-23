@@ -214,7 +214,7 @@ export function initApp(): void {
             const scrollTop = ui.content.scrollTop;
             renderEpisodes(current.media, current.episodes, undefined, current.selectedSeason);
             ui.content.scrollTop = scrollTop;
-        }
+        } else refreshHomeStrip();
     });
     iina.onMessage(MESSAGE_NAMES.NowPlaying, (data) => {
         nowPlaying = parseNowPlaying(data);
@@ -782,10 +782,9 @@ function renderMedia(items: Media[], query: string, failedSources = 0): void {
     const fragment = document.createDocumentFragment();
     if (failedSources > 0) fragment.appendChild(addonWarning(failedSources, "catalog"));
     if (!query && watchHistory.length > 0) {
-        // Both only exist because history is non-empty, so both go when the last entry is removed.
+        // Like the strip, only there while history is.
         const history = historySection(continueWatching(), true);
         const heading = contentHeading("Trending");
-        history.dataset.historyChrome = "";
         heading.dataset.historyChrome = "";
         fragment.append(history, heading);
     }
@@ -839,6 +838,7 @@ const HOME_HISTORY_CARDS = 6;
 
 interface HomeStrip {
     section: HTMLElement;
+    key: string;
     fill(): void;
 }
 
@@ -872,7 +872,9 @@ function historySection(entries: WatchHistoryEntry[], home: boolean): HTMLElemen
         }
     };
     fill();
-    homeStrip = { section, fill };
+    // Only exists because history is non-empty, so it goes when the last entry is removed.
+    section.dataset.historyChrome = "";
+    homeStrip = { section, key: homeStripKey(entries, episodeWatchState), fill };
     return section;
 }
 
@@ -1030,6 +1032,30 @@ function refillHomeStrip(): void {
         ui.content.querySelectorAll("[data-history-chrome]").forEach((node) => node.remove());
     }
     ui.title.textContent = watchHistory.length > 0 ? "Browse" : "Trending";
+}
+
+/** Everything a Continue Watching card is drawn from. */
+export function homeStripKey(entries: WatchHistoryEntry[], state: EpisodeWatchState): string {
+    return JSON.stringify([entries.map((entry) => [entry.id, entry.progress, entry.watched]), state]);
+}
+
+/**
+ * A pull usually lands after the home view is already on screen. Only the strip is replaced, so
+ * the catalog and scroll position stay, and only when it would look different: progress saves send
+ * the same message every half minute.
+ */
+function refreshHomeStrip(): void {
+    // A view still loading reads the new history when it renders.
+    if (view.kind !== "home" || homeQuery || !ui.loading.classList.contains("hidden")) return;
+    const entries = continueWatching();
+    const strip = homeStrip;
+    if (!strip?.section.isConnected) {
+        if (entries.length > 0) void loadHome("");
+        return;
+    }
+    if (strip.key === homeStripKey(entries, episodeWatchState)) return;
+    strip.section.replaceWith(historySection(entries, true));
+    refillHomeStrip();
 }
 
 function contentHeading(title: string, action?: () => void): HTMLElement {

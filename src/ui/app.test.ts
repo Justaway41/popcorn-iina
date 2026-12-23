@@ -20,6 +20,7 @@ import {
     getEpisodeOrderLabel,
     getProgressDisplay,
     getSizeSortControl,
+    homeStripKey,
     getPendingPlayback,
     isPendingStream,
     mergeSettledCatalogResults,
@@ -29,6 +30,7 @@ import {
     restoreSearchFocus
 } from "./app";
 import { isEpisodeWatched, parseEpisodeWatchState } from "../shared/history";
+import type { WatchHistoryEntry } from "../shared/history";
 import type { Episode, Media } from "../shared/stremio";
 
 const appSource = await Bun.file(new URL("./app.ts", import.meta.url)).text();
@@ -542,4 +544,18 @@ test("the sidebar marks the pressed row and drops the mark when playback is repo
     expect(appSource).not.toMatch(/dataset\.url\s*=/);
     expect(styleSource).toContain(".srow--starting");
     expect(styleSource).toContain("prefers-reduced-motion");
+});
+
+test("a sync repaints Continue Watching only when it changed what the strip shows", () => {
+    const entry = { id: "tt1:1:1", progress: 40, watched: false } as WatchHistoryEntry;
+    const state = parseEpisodeWatchState(null, []);
+    const key = homeStripKey([entry], state);
+    expect(homeStripKey([{ ...entry }], parseEpisodeWatchState(null, []))).toBe(key);
+    expect(homeStripKey([{ ...entry, progress: 55 }], state)).not.toBe(key);
+    expect(homeStripKey([{ ...entry, watched: true }], state)).not.toBe(key);
+    // A mark from another device moves an up-next card without touching the history entry.
+    const marked = parseEpisodeWatchState({ local: [], simkl: [{ id: "tt1", episodes: ["1:2"] }], simklCours: [] }, []);
+    expect(homeStripKey([entry], marked)).not.toBe(key);
+    // The home screen used to ignore the message, so a finished sync stayed invisible there.
+    expect(appSource).toContain("else refreshHomeStrip();");
 });

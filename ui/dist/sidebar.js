@@ -862,9 +862,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.9.0",
+    version: "2.9.1",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 31,
+    ghVersion: 32,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
@@ -1007,7 +1007,8 @@
         const scrollTop = ui.content.scrollTop;
         renderEpisodes(current.media, current.episodes, undefined, current.selectedSeason);
         ui.content.scrollTop = scrollTop;
-      }
+      } else
+        refreshHomeStrip();
     });
     iina.onMessage(MESSAGE_NAMES.NowPlaying, (data) => {
       nowPlaying = parseNowPlaying(data);
@@ -1443,7 +1444,6 @@
     if (!query && watchHistory.length > 0) {
       const history = historySection(continueWatching(), true);
       const heading = contentHeading("Trending");
-      history.dataset.historyChrome = "";
       heading.dataset.historyChrome = "";
       fragment.append(history, heading);
     }
@@ -1499,7 +1499,8 @@
       }
     };
     fill();
-    homeStrip = { section, fill };
+    section.dataset.historyChrome = "";
+    homeStrip = { section, key: homeStripKey(entries, episodeWatchState), fill };
     return section;
   }
   function historySlot(entry, upNext) {
@@ -1593,6 +1594,24 @@
       ui.content.querySelectorAll("[data-history-chrome]").forEach((node) => node.remove());
     }
     ui.title.textContent = watchHistory.length > 0 ? "Browse" : "Trending";
+  }
+  function homeStripKey(entries, state) {
+    return JSON.stringify([entries.map((entry) => [entry.id, entry.progress, entry.watched]), state]);
+  }
+  function refreshHomeStrip() {
+    if (view.kind !== "home" || homeQuery || !ui.loading.classList.contains("hidden"))
+      return;
+    const entries = continueWatching();
+    const strip = homeStrip;
+    if (!strip?.section.isConnected) {
+      if (entries.length > 0)
+        loadHome("");
+      return;
+    }
+    if (strip.key === homeStripKey(entries, episodeWatchState))
+      return;
+    strip.section.replaceWith(historySection(entries, true));
+    refillHomeStrip();
   }
   function contentHeading(title, action) {
     const heading = document.createElement("div");
