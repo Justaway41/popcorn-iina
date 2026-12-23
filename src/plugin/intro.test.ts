@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
 
 import {
+    buildTheIntroDbQueries,
+    mergeSegments,
+    parseTheIntroDbSegments,
     findChapterCredits,
     findChapterIntro,
+    findChapterRecap,
     getOverlayAction,
     isInsideIntro,
     NEXT_EPISODE_TAIL_SEC,
@@ -189,8 +193,17 @@ test("rejects skip intervals that would seek out of the episode", () => {
         .toEqual({ intro: null, recap: null, credits: null });
     expect(sanitizeSegments({ intro, recap: { start: 0, end: 30 }, credits }, 1440))
         .toEqual({ intro, recap: { start: 0, end: 30 }, credits });
-    // credits legitimately run to the end of the file
-    expect(sanitizeSegments({ intro, recap: null, credits: { start: 1400, end: 1500 } }, 1440))
+    // credits legitimately run to the end of the file, and a submission timed against a slightly
+    // longer cut runs just past it: that is still where the credits are
+    expect(sanitizeSegments({ intro, recap: null, credits: { start: 1400, end: 1440.1 } }, 1440))
+        .toEqual({ intro, recap: null, credits: { start: 1400, end: 1440 } });
+    // far past it is another edit, whose timings say nothing about this file
+    expect(sanitizeSegments({ intro, recap: null, credits: { start: 1400, end: 1520 } }, 1440))
+        .toEqual({ intro, recap: null, credits: null });
+    expect(sanitizeSegments({ intro, recap: null, credits: { start: 1450, end: 1480 } }, 1440))
+        .toEqual({ intro, recap: null, credits: null });
+    // an opening filed as credits, as TheIntroDB does for Naruto S04E13, is not an outro
+    expect(sanitizeSegments({ intro, recap: null, credits: { start: 0, end: 89 } }, 1440))
         .toEqual({ intro, recap: null, credits: null });
     // an unknown duration cannot rule anything out beyond the length of the segment itself
     expect(sanitizeSegments({ intro, recap: null, credits }, 0))
@@ -227,6 +240,63 @@ test("credits too long to be an ending song are not offered as a skip", () => {
 
     expect(getOverlayAction(300, segments, true, 1440)).toBeNull();
     expect(getOverlayAction(1400, segments, true, 1440)).toBe("next");
+});
+
+test("an outro with a scene after it is skipped, however short that scene is", () => {
+    // The ordinary anime shape: the ending song, then half a minute of epilogue or preview.
+    const anime = { intro: null, recap: null, credits: { start: 1300, end: 1390 } };
+    expect(getOverlayAction(1350, anime, true, 1420)).toBe("credits");
+    // Once past the outro there is nothing left to skip, so leaving is offered over the scene.
+    expect(getOverlayAction(1391, anime, true, 1420)).toBe("next");
+    // A few seconds of black or a studio card is not a scene worth stopping for.
+    expect(getOverlayAction(1350, anime, true, 1398)).toBe("next");
+});
+
+test("credits too long to skip still offer the next episode when they close the file", () => {
+    const long = { intro: null, recap: null, credits: { start: 3200, end: 3560 } };
+    expect(getOverlayAction(3300, long, true, 3590)).toBe("next");
+});
+
+test("the tail does not offer the next episode before credits known to start later", () => {
+    const short = { intro: null, recap: null, credits: { start: 1475, end: 1500 } };
+    expect(getOverlayAction(1450, short, true, 1500)).toBeNull();
+    expect(getOverlayAction(1480, short, true, 1500)).toBe("next");
+});
+
+test("prefers the chapter naming the opening song over one calling the cold open Intro", () => {
+    expect(findChapterIntro([
+        { title: "Intro", start: 0 }, { title: "OP", start: 37 }, { title: "Part A", start: 127 }
+    ])).toEqual({ start: 37, end: 127 });
+    // Avant is the scene before the opening, which is the episode itself.
+    expect(findChapterIntro([
+        { title: "Avant", start: 0 }, { title: "OP", start: 389 }, { title: "Part A", start: 479 }
+    ])).toEqual({ start: 389, end: 479 });
+    expect(findChapterIntro([{ title: "Avant", start: 0 }, { title: "Part A", start: 90 }])).toBeNull();
+});
+
+test("reads the other chapter names real releases use", () => {
+    expect(findChapterIntro([{ title: "Title Credits", start: 204 }, { title: "Scene", start: 213 }]))
+        .toEqual({ start: 204, end: 213 });
+    const portuguese = [
+        { title: "Abertura (Song)", start: 69 }, { title: "Episódio", start: 159 },
+        { title: "Encerramento (Song)", start: 1328 }, { title: "Aviso", start: 1418 }
+    ];
+    expect(findChapterIntro(portuguese)).toEqual({ start: 69, end: 159 });
+    expect(findChapterCredits(portuguese, 1440)).toEqual({ start: 1328, end: 1418 });
+    expect(findChapterRecap([
+        { title: "Opening", start: 11 }, { title: "Recap", start: 101 }, { title: "Part A", start: 190 }
+    ])).toEqual({ start: 101, end: 190 });
+});
+
+test("takes the credits that close the episode, not a stray one near the start", () => {
+    const stray = { title: "End Credits", start: 169 };
+    const scene = { title: "Scene", start: 178 };
+    expect(findChapterCredits([stray, scene, { title: "End Credits", start: 2535 }], 2600))
+        .toEqual({ start: 2535, end: 2600 });
+    // Two in a row are one run of credits.
+    expect(findChapterCredits([
+        { title: "ED", start: 1300 }, { title: "Credits", start: 1390 }, { title: "Preview", start: 1410 }
+    ], 1440)).toEqual({ start: 1300, end: 1410 });
 });
 
 const search = (media: unknown[]) => ({ data: { Page: { media } } });
@@ -360,4 +430,71 @@ test("takes the AniSkip submission nearest the file's runtime, and none for a di
     expect(parseAniSkipInterval(response, "op", 1600)).toBeNull();
     // Without a runtime to compare against, the first valid submission stands, as before.
     expect(parseAniSkipInterval(response, "op")).toEqual({ start: 198, end: 288 });
+});
+
+test("reads TheIntroDB segments, whose open ends mean the edges of the file", () => {
+    // captured from api.theintrodb.org for Naruto S02E43, plus a recap marked as absent
+    expect(parseTheIntroDbSegments({
+        intro: [{ start_ms: null, end_ms: 101802 }],
+        recap: [{ start_ms: 0, end_ms: 0 }],
+        credits: [{ start_ms: 1287000, end_ms: null }]
+    }, 1390)).toEqual({ intro: { start: 0, end: 101.802 }, recap: null, credits: { start: 1287, end: 1390 } });
+    // Without a duration the end of the file is unknown, not a guess.
+    expect(parseTheIntroDbSegments({ credits: [{ start_ms: 1287000, end_ms: null }] }, 0).credits).toBeNull();
+    for (const bad of [null, "", { intro: {} }, { intro: [null, { start_ms: "1", end_ms: 5 }, { start_ms: 9, end_ms: 3 }] }]) {
+        expect(parseTheIntroDbSegments(bad, 1390)).toEqual({ intro: null, recap: null, credits: null });
+    }
+});
+
+test("takes the closing credits when TheIntroDB lists several", () => {
+    // captured for Naruto S04E13, whose first entry is the opening under the wrong name
+    expect(parseTheIntroDbSegments({
+        credits: [{ start_ms: 0, end_ms: 89465 }, { start_ms: 1284000, end_ms: null }]
+    }, 1414).credits).toEqual({ start: 1284, end: 1414 });
+});
+
+test("ignores TheIntroDB timings taken from a different edit", () => {
+    const timed = (group_duration_ms: number) => ({ group_duration_ms, intro: [{ start_ms: 1000, end_ms: 90000 }] });
+    expect(parseTheIntroDbSegments(timed(1430_000), 1390).intro).toEqual({ start: 1, end: 90 });
+    expect(parseTheIntroDbSegments(timed(1600_000), 1390).intro).toBeNull();
+});
+
+test("addresses TheIntroDB by IMDb id, then by TVDB id", () => {
+    const at = { season: 2, episode: 5 };
+    const media = { imdbId: "tt0409591", tvdbId: "78857" };
+    expect(buildTheIntroDbQueries(media, at, [at])).toEqual([
+        "imdb_id=tt0409591&season=2&episode=5", "tvdb_id=78857&season=2&episode=5"
+    ]);
+    expect(buildTheIntroDbQueries({ imdbId: "tt0409591" }, at, [at])).toEqual(["imdb_id=tt0409591&season=2&episode=5"]);
+    expect(buildTheIntroDbQueries({ imdbId: "", tvdbId: "78857" }, at, [at])).toEqual([]);
+    expect(buildTheIntroDbQueries(media, { season: 0, episode: 1 }, [])).toEqual([]);
+});
+
+test("Thousand-Year Blood War is one late season of Bleach, never that series' own season one", () => {
+    const episodes = [13, 13, 14, 10].flatMap((count, index) =>
+        Array.from({ length: count }, (_, episode) => ({ season: index + 1, episode: episode + 1 })));
+    const media = { imdbId: "tt14986406", tvdbId: "74796" };
+    expect(buildTheIntroDbQueries(media, { season: 1, episode: 5 }, episodes))
+        .toEqual(["tvdb_id=74796&season=17&episode=5"]);
+    expect(buildTheIntroDbQueries(media, { season: 3, episode: 6 }, episodes))
+        .toEqual(["tvdb_id=74796&season=17&episode=32"]);
+});
+
+test("the more trusted source keeps an interval whichever answered first", () => {
+    const interval = (start: number) => ({ start, end: start + 10 });
+    expect(mergeSegments([
+        { intro: null, recap: null, credits: interval(1) },
+        { intro: interval(2), recap: null, credits: interval(2) },
+        { intro: interval(3), recap: interval(3), credits: interval(3) }
+    ])).toEqual({ intro: interval(2), recap: interval(3), credits: interval(1) });
+});
+
+test("Skip Intro is offered just before the marked start, since markers run a few seconds late", () => {
+    const segments = { intro: { start: 50, end: 138 }, recap: null, credits: null };
+    expect(getOverlayAction(46.9, segments, true, 1420)).toBeNull();
+    expect(getOverlayAction(47, segments, true, 1420)).toBe("intro");
+    expect(getOverlayAction(137.9, segments, true, 1420)).toBe("intro");
+    expect(getOverlayAction(138, segments, true, 1420)).toBeNull();
+    // A recap running up to the intro is still the one to skip.
+    expect(getOverlayAction(48, { ...segments, recap: { start: 10, end: 50 } }, true, 1420)).toBe("recap");
 });

@@ -425,7 +425,8 @@ function parseMedia(value: unknown): Media | null {
         ...(getString(item.sourceManifestUrl) ? { sourceManifestUrl: getString(item.sourceManifestUrl) } : {}),
         ...(getString(item.providerId) ? { providerId: getString(item.providerId) } : {}),
         ...(getString(item.providerType) ? { providerType: getString(item.providerType) } : {}),
-        ...(getString(item.malId) ? { malId: getString(item.malId) } : {})
+        ...(getString(item.malId) ? { malId: getString(item.malId) } : {}),
+        ...(getString(item.tvdbId) ? { tvdbId: getString(item.tvdbId) } : {})
     };
 }
 

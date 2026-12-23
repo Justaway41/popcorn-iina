@@ -21,46 +21,78 @@ export const NEXT_EPISODE_TAIL_SEC = 60;
 const MIN_TAIL_DURATION_SEC = 300;
 
 /**
+ * Less than this after the credits is black or a studio card; more is something to watch. Half of
+ * the anime episodes measured hold 15-60s of epilogue or preview behind the ending song, so this
+ * has to stay well below the tail.
+ */
+const POST_CREDITS_MIN_SEC = 10;
+
+/**
+ * How early Skip Intro appears. Start markers are imprecise: half the chaptered files measured round
+ * to a whole second, and two databases put the same opening up to 3s apart in 23 of 26 episodes.
+ * Without a lead the opening plays for a moment with no button.
+ */
+const INTRO_LEAD_SEC = 3;
+
+/** How far past the file credits may run before they were timed against a different edit. */
+const CREDITS_OVERRUN_TOLERANCE_SEC = 60;
+
+/**
  * Chapter names are whatever the person who encoded the file typed. Exact-match patterns missed
  * everything but the four most literal spellings, so `Ending Song`, `ED1`, and `NCED` - all
  * ordinary in anime releases - left the file looking as though it had no marked segments at all.
  * Deliberately still strict at the start of the name: `Endcard` and `Introduction` are not these.
+ *
+ * Openings are in order of preference. A release that marks both `Intro` and `OP` uses the first
+ * for the scene before the song, and skipping that skipped the episode.
  */
-const INTRO_CHAPTER = /^(?:intro|opening|avant)\b|^(?:nc)?op\s*\d*$/i;
-const CREDITS_CHAPTER = /^(?:ending|credits|outro|end\s*credits)\b|^(?:nc)?ed\s*\d*$/i;
+const INTRO_CHAPTERS = [
+    /^(?:opening|abertura|title\s+(?:credits|sequence))\b|^(?:nc)?op\s*\d*$/i,
+    /^intro\b/i
+];
+const CREDITS_CHAPTER = /^(?:ending|credits|outro|end\s*credits|encerramento)\b|^(?:nc)?ed\s*\d*$/i;
+const RECAP_CHAPTER = /^recap\b/i;
 
-export function findChapterIntro(
-    chapters: Array<{ title: string; start: number }>
-): IntroInterval | null {
-    return findChapterInterval(chapters, INTRO_CHAPTER);
+interface Chapter {
+    title: string;
+    start: number;
 }
 
-export function findChapterCredits(
-    chapters: Array<{ title: string; start: number }>,
-    duration: number
-): IntroInterval | null {
-    return findChapterInterval(
-        chapters,
-        CREDITS_CHAPTER,
-        Number.isFinite(duration) && duration > 0 ? duration : null
-    );
+export function findChapterIntro(chapters: Chapter[]): IntroInterval | null {
+    const sorted = sortChapters(chapters);
+    const names = INTRO_CHAPTERS.find((pattern) => sorted.some((chapter) => pattern.test(chapter.title.trim())));
+    return names ? chapterInterval(sorted, sorted.findIndex((chapter) => names.test(chapter.title.trim()))) : null;
 }
 
-function findChapterInterval(
-    chapters: Array<{ title: string; start: number }>,
-    names: RegExp,
-    fallbackEnd: number | null = null
-): IntroInterval | null {
-    const sorted = chapters
+export function findChapterRecap(chapters: Chapter[]): IntroInterval | null {
+    const sorted = sortChapters(chapters);
+    return chapterInterval(sorted, sorted.findIndex((chapter) => RECAP_CHAPTER.test(chapter.title.trim())));
+}
+
+/** The last run of credits chapters: a stray one earlier is a mislabel. */
+export function findChapterCredits(chapters: Chapter[], duration: number): IntroInterval | null {
+    const known = Number.isFinite(duration) && duration > 0;
+    const sorted = sortChapters(chapters);
+    const isCredits = (chapter: Chapter | undefined) => Boolean(chapter && CREDITS_CHAPTER.test(chapter.title.trim()));
+    const last = sorted.map(isCredits).lastIndexOf(true);
+    let first = last;
+    while (isCredits(sorted[first - 1])) first -= 1;
+    if (last === -1) return null;
+    const interval = chapterInterval(sorted, last, known ? duration : null);
+    return interval && { start: sorted[first].start, end: interval.end };
+}
+
+function sortChapters(chapters: Chapter[]): Chapter[] {
+    return chapters
         .filter((chapter) => Number.isFinite(chapter.start))
         .sort((a, b) => a.start - b.start);
-    const index = sorted.findIndex((chapter) => names.test(chapter.title.trim()));
+}
+
+function chapterInterval(sorted: Chapter[], index: number, fallbackEnd: number | null = null): IntroInterval | null {
     if (index === -1) return null;
-    const next = sorted.slice(index + 1).find((chapter) => chapter.start > sorted[index].start);
-    const end = next?.start ?? fallbackEnd;
-    return end !== null && end > sorted[index].start
-        ? { start: sorted[index].start, end }
-        : null;
+    const { start } = sorted[index];
+    const end = sorted.slice(index + 1).find((chapter) => chapter.start > start)?.start ?? fallbackEnd;
+    return end !== null && end > start ? { start, end } : null;
 }
 
 export function parseKitsuMalId(value: unknown): string {
@@ -101,7 +133,7 @@ const SEASON_SNAP_TOLERANCE = 2;
  * submission answered 404 and the episode looked unknown. Asking for every submission and
  * choosing the nearest keeps those; past a minute the rip is a different edit.
  */
-export const ANISKIP_LENGTH_TOLERANCE_SEC = 60;
+export const RELEASE_LENGTH_TOLERANCE_SEC = 60;
 
 function normalizeTitle(value: string): string {
     return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -286,7 +318,7 @@ function courSegments(
 /**
  * The interval of one type from an AniSkip answer that holds every submission for the episode.
  * With a duration, the submission nearest the file's runtime wins, and one further away than
- * `ANISKIP_LENGTH_TOLERANCE_SEC` is for a different cut and is left alone.
+ * `RELEASE_LENGTH_TOLERANCE_SEC` is for a different cut and is left alone.
  */
 export function parseAniSkipInterval(
     value: unknown,
@@ -305,7 +337,7 @@ export function parseAniSkipInterval(
         if (start === null || end === null || start < 0 || start >= end) continue;
         const length = numberValue(item.episodeLength);
         const distance = duration > 0 && length !== null ? Math.abs(length - duration) : 0;
-        if (distance > ANISKIP_LENGTH_TOLERANCE_SEC) continue;
+        if (distance > RELEASE_LENGTH_TOLERANCE_SEC) continue;
         if (!best || distance < best.distance) best = { interval: { start, end }, distance };
     }
     return best?.interval ?? null;
@@ -325,6 +357,76 @@ export function parseIntroDbSegment(
     return start !== null && end !== null && start >= 0 && start < end ? { start, end } : null;
 }
 
+/**
+ * TheIntroDB lists every submission group for an episode. An open start or end means that edge of
+ * the file, and a segment from zero to zero says the episode has none.
+ */
+export function parseTheIntroDbSegments(value: unknown, duration: number): PlaybackSegments {
+    const response = record(value);
+    const known = Number.isFinite(duration) && duration > 0;
+    const length = numberValue(response?.group_duration_ms);
+    // It answers with the nearest release it has, which can be minutes away from this one.
+    const otherEdit = known && length !== null && length > 0 &&
+        Math.abs(length / 1000 - duration) > RELEASE_LENGTH_TOLERANCE_SEC;
+    const usable = (type: string): IntroInterval[] => {
+        const segments = response?.[type];
+        if (otherEdit || !Array.isArray(segments)) return [];
+        return segments.flatMap((item) => {
+            const segment = record(item);
+            if (!segment) return [];
+            const start = segment.start_ms === null ? 0 : numberValue(segment.start_ms);
+            const end = segment.end_ms === null ? (known ? duration * 1000 : null) : numberValue(segment.end_ms);
+            return start !== null && end !== null && start >= 0 && start < end
+                ? [{ start: start / 1000, end: end / 1000 }]
+                : [];
+        });
+    };
+    return {
+        intro: usable("intro")[0] ?? null,
+        recap: usable("recap")[0] ?? null,
+        // The ones that close the episode; an earlier entry is a mid-credits scene's or a mislabel.
+        credits: usable("credits").sort((a, b) => b.start - a.start)[0] ?? null
+    };
+}
+
+/**
+ * Shows Cinemeta lists on their own that TVDB files as one later season of an older series. Its
+ * TVDB id then names the older series, whose season one is a different programme.
+ * ponytail: one known show; add rows as they turn up, there is no general signal for it.
+ */
+const TVDB_SEASONS: Record<string, { tvdbId: string; season: number }> = {
+    // Bleach: Thousand-Year Blood War, all four parts in one run of fifty episodes.
+    tt14986406: { tvdbId: "74796", season: 17 }
+};
+
+/** The ways to ask TheIntroDB for an episode, in the order to try them. */
+export function buildTheIntroDbQueries(
+    media: { imdbId: string; tvdbId?: string },
+    current: { season: number; episode: number },
+    episodes: Array<{ season: number; episode: number }>
+): string[] {
+    const { season, episode } = current;
+    if (!/^tt\d+$/.test(media.imdbId) || !(season >= 1) || !(episode >= 1)) return [];
+    const known = TVDB_SEASONS[media.imdbId];
+    if (known) {
+        const before = seasonEpisodeCounts(episodes)
+            .reduce((total, entry) => entry.season < season ? total + entry.count : total, 0);
+        return [`tvdb_id=${known.tvdbId}&season=${known.season}&episode=${before + episode}`];
+    }
+    const at = `season=${season}&episode=${episode}`;
+    return [
+        `imdb_id=${media.imdbId}&${at}`,
+        ...(media.tvdbId && /^\d+$/.test(media.tvdbId) ? [`tvdb_id=${media.tvdbId}&${at}`] : [])
+    ];
+}
+
+/** Each interval from the first source holding it, so trust decides and not who answered first. */
+export function mergeSegments(sources: PlaybackSegments[]): PlaybackSegments {
+    const pick = (type: keyof PlaybackSegments) =>
+        sources.find((source) => source[type])?.[type] ?? null;
+    return { intro: pick("intro"), recap: pick("recap"), credits: pick("credits") };
+}
+
 export function isInsideIntro(time: number, interval: IntroInterval | null): boolean {
     return Boolean(interval && Number.isFinite(time) && time >= interval.start && time < interval.end);
 }
@@ -338,34 +440,52 @@ function isInsideTail(time: number, duration: number): boolean {
 export function getOverlayAction(
     time: number,
     segments: PlaybackSegments,
-    nextReady: boolean,
+    hasNext: boolean,
     duration = 0
 ): OverlayAction | null {
     // A recap runs before the intro, so it is offered first.
     if (isInsideIntro(time, segments.recap)) return "recap";
-    if (isInsideIntro(time, segments.intro)) return "intro";
+    const intro = segments.intro;
+    if (intro && isInsideIntro(time, { start: intro.start - INTRO_LEAD_SEC, end: intro.end })) return "intro";
     const credits = segments.credits;
+    // Known credits are a better answer than the tail to when the episode ends.
+    if (credits && time < credits.start) return null;
     if (credits && isInsideIntro(time, credits)) {
-        // An ending song the episode plays past is an outro to skip, not the end of the episode.
-        // Offering Next Episode there ended a file that still had a scene left in it.
-        if (!endsEpisode(credits, duration)) {
-            // Skipping an outro is a seek inside this file, so unlike Next Episode it needs
-            // nothing loaded and must still be offered when no next episode is ready.
-            // Too long to be an ending song is bad data: seeking to the end of such an interval
-            // would drop the viewer somewhere arbitrary, so offer nothing instead.
-            return credits.end - credits.start <= MAX_SKIP_SEGMENT_SEC ? "credits" : null;
+        // An ending song with a scene, epilogue, or preview after it is an outro to skip, not the
+        // end of the episode: Next Episode there threw away what was left to watch. It is offered
+        // as soon as the outro is behind. Skipping seeks inside this file, so unlike Next Episode
+        // it does not need another episode to exist.
+        // Too long to be an ending song is bad data: seeking to the end of such an interval
+        // would drop the viewer somewhere arbitrary.
+        if (hasSceneAfter(credits, duration) && credits.end - credits.start <= MAX_SKIP_SEGMENT_SEC) {
+            return "credits";
         }
-        return nextReady ? "next" : null;
+        return hasNext && endsEpisode(credits, duration) ? "next" : null;
     }
     // Stands in when no credits interval was supplied, and closes out an episode that played on
     // past its outro.
-    return nextReady && isInsideTail(time, duration) ? "next" : null;
+    return hasNext && isInsideTail(time, duration) ? "next" : null;
 }
 
-/** Whether credits run to the end of the file rather than sitting inside the episode. */
+function hasSceneAfter(credits: IntroInterval, duration: number): boolean {
+    return Number.isFinite(duration) && duration - credits.end > POST_CREDITS_MIN_SEC;
+}
+
+/** Whether credits run into the end of the file rather than sitting inside the episode. */
 function endsEpisode(credits: IntroInterval, duration: number): boolean {
     if (!Number.isFinite(duration) || duration <= 0) return true;
     return credits.end > duration - NEXT_EPISODE_TAIL_SEC;
+}
+
+/** Whether playback is close enough to its end that the next episode's link is worth fetching. */
+export function isNearEnd(
+    time: number,
+    credits: IntroInterval | null,
+    duration: number,
+    leadSec: number
+): boolean {
+    if (!Number.isFinite(time) || !Number.isFinite(duration) || duration <= 0) return false;
+    return time >= Math.min(credits?.start ?? duration, duration - NEXT_EPISODE_TAIL_SEC) - leadSec;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -394,11 +514,20 @@ export function sanitizeSegments(found: PlaybackSegments, duration: number): Pla
     const known = Number.isFinite(duration) && duration > 0;
     const inFile = (interval: IntroInterval | null) =>
         interval && (!known || interval.end <= duration) ? interval : null;
+    // Credits run to the end of the file, so timings from a cut a moment longer end just past
+    // this one. Discarding those lost a third of the outros a database had.
+    const closing = (interval: IntroInterval | null) => {
+        if (!interval || !known) return interval;
+        // Credits in the first half are an opening filed under the wrong name.
+        if (interval.start < duration / 2) return null;
+        if (interval.start >= duration || interval.end > duration + CREDITS_OVERRUN_TOLERANCE_SEC) return null;
+        return { start: interval.start, end: Math.min(interval.end, duration) };
+    };
     const skippable = (interval: IntroInterval | null) => {
         const inside = inFile(interval);
         if (!inside || inside.end - inside.start > MAX_SKIP_SEGMENT_SEC) return null;
         // Landing inside the tail would immediately offer Next Episode instead of the episode.
         return !known || inside.end <= duration - NEXT_EPISODE_TAIL_SEC ? inside : null;
     };
-    return { intro: skippable(found.intro), recap: skippable(found.recap), credits: inFile(found.credits) };
+    return { intro: skippable(found.intro), recap: skippable(found.recap), credits: closing(found.credits) };
 }

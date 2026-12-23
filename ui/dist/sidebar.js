@@ -385,7 +385,8 @@
       ...getString2(item.sourceManifestUrl) ? { sourceManifestUrl: getString2(item.sourceManifestUrl) } : {},
       ...getString2(item.providerId) ? { providerId: getString2(item.providerId) } : {},
       ...getString2(item.providerType) ? { providerType: getString2(item.providerType) } : {},
-      ...getString2(item.malId) ? { malId: getString2(item.malId) } : {}
+      ...getString2(item.malId) ? { malId: getString2(item.malId) } : {},
+      ...getString2(item.tvdbId) ? { tvdbId: getString2(item.tvdbId) } : {}
     };
   }
   function parseEpisode(value) {
@@ -545,6 +546,7 @@
         return [];
       }
       const imdbId = firstImdbId(item?.imdb_id, id, getRecord3(item?.behaviorHints)?.defaultVideoId);
+      const tvdbId = getStringOrNumber(item?.tvdb_id);
       return [{
         id,
         imdbId,
@@ -555,7 +557,8 @@
         sourceManifestUrl: source.manifestUrl,
         providerId: id,
         providerType,
-        malId: getStringOrNumber(item?.mal_id)
+        malId: getStringOrNumber(item?.mal_id),
+        .../^\d+$/.test(tvdbId) ? { tvdbId } : {}
       }];
     });
   }

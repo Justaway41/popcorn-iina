@@ -27,6 +27,7 @@ import {
     parseReleaseShowTitle
 } from "./stremio";
 import { parseAddonManifest } from "./addons";
+import { parseWatchHistory } from "./history";
 
 test("builds a lazy poster fallback for an IMDb item", () => {
     expect(buildCinemetaPosterUrl("tt123")).toBe(
@@ -638,4 +639,19 @@ test("keeps playable stream subtitle links and release metadata separate from la
         lang: "eng", url: "https://subs.example/en", filename: "Show.S01E02.srt", movieReleaseName: "",
         fps: 23.976, season: 0, episode: 0
     }]);
+});
+
+test("carries the TVDB series id through metadata, history and a source without one", () => {
+    const preview = { id: "tt1", imdbId: "tt1", type: "series" as const, name: "Example", releaseInfo: "", poster: "" };
+    const load = (tvdb_id: unknown, media = preview) => parseMediaMetadata(
+        { meta: { id: "tt1", type: "series", name: "Example", tvdb_id, videos: [] } }, { manifestUrl: "" }, media
+    ).media.tvdbId;
+    // Cinemeta sends both a number and a string.
+    expect(load(74796)).toBe("74796");
+    expect(load("78857")).toBe("78857");
+    expect(load(null)).toBeUndefined();
+    expect(load("78857&season=1")).toBeUndefined();
+    expect(load(null, { ...preview, tvdbId: "5" } as typeof preview)).toBe("5");
+    const entry = { media: { ...preview, tvdbId: "5" }, lastPlayedAt: "2026-01-01T00:00:00Z", watched: false, progress: 5, id: "tt1", episode: null };
+    expect(parseWatchHistory([entry])[0]?.media.tvdbId).toBe("5");
 });

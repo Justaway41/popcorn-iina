@@ -16,6 +16,8 @@ export interface Media {
     providerId?: string;
     providerType?: string;
     malId?: string;
+    /** Series id only: Cinemeta can point it at a longer series this show is one season of. */
+    tvdbId?: string;
 }
 
 export interface Episode {
@@ -227,6 +229,7 @@ export function parseMediaResponse(
             return [];
         }
         const imdbId = firstImdbId(item?.imdb_id, id, getRecord(item?.behaviorHints)?.defaultVideoId);
+        const tvdbId = getStringOrNumber(item?.tvdb_id);
         return [{
             id,
             imdbId,
@@ -237,7 +240,8 @@ export function parseMediaResponse(
             sourceManifestUrl: source.manifestUrl,
             providerId: id,
             providerType,
-            malId: getStringOrNumber(item?.mal_id)
+            malId: getStringOrNumber(item?.mal_id),
+            ...(/^\d+$/.test(tvdbId) ? { tvdbId } : {})
         }];
     });
 }

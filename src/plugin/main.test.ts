@@ -26,7 +26,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         ["path", "assets/Popcorn.png"], ["duration", 1500], ["time-pos", 10],
         ["percent-pos", 1], ["pause", false], ["filename", "Example.S01E01.1080p.mkv"]
     ]);
-    const requests: Array<{ url: string; answer: (data: unknown) => void }> = [];
+    const requests: Array<{ url: string; answer: (data: unknown, statusCode?: number, rejects?: boolean) => void }> = [];
     const notices: string[] = [];
     const subtitleCommands: string[][] = [];
     const tracks = new Map<string, string>();
@@ -35,6 +35,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     const clipboardReads: Array<(result: unknown) => void> = [];
     const calls: Array<{ method: string; context: string }> = [];
     const sidebarPosts: Array<{ name: string; data: unknown }> = [];
+    const sidebar = { shows: 0 };
     const uiVisibility: boolean[] = [];
     const clickableValues: boolean[] = [];
     const view = { modes: 0, visible: false, content: "", clickable: false };
@@ -46,8 +47,9 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         context = "player";
         try { callback(); } finally { context = "network"; }
     };
-    const request = (url: string) => new Promise((resolve) => {
-        requests.push({ url, answer: (data) => resolve({ statusCode: 200, data, text: data }) });
+    const request = (url: string) => new Promise((resolve, reject) => {
+        requests.push({ url, answer: (data, statusCode = 200, rejects = false) =>
+            (rejects ? reject : resolve)({ statusCode, data, text: data }) });
     });
     let now = Date.now();
     runInNewContext(entry, {
@@ -98,7 +100,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
                 }
             },
             sidebar: {
-                loadFile: noop, show: noop, hide: noop,
+                loadFile: noop, show: () => { sidebar.shows++; }, hide: noop,
                 postMessage: (name: string, data: unknown) => sidebarPosts.push({ name, data }),
                 onMessage: (name: string, callback: (data: unknown) => void) => messages.set(name, callback)
             },
@@ -129,7 +131,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         }
     });
     return {
-        notices, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
+        notices, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
         advance: (ms: number) => { now += ms; },
         pointer: (kind: string, x: number, y: number) => {
             let handled = false;
@@ -141,10 +143,10 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         click: (action: string) => onPlayer(() => overlayMessages.get("overlayAction")!({ action })),
         send: (name: string, data: unknown) => onPlayer(() => messages.get(name)!(data)),
         key: (name: string) => keys.get(name)!(),
-        async answer(host: string, data: unknown) {
+        async answer(host: string, data: unknown, statusCode?: number, rejects?: boolean) {
             const index = requests.findIndex((request) => request.url.includes(host));
             expect(index).toBeGreaterThanOrEqual(0);
-            requests.splice(index, 1)[0].answer(data);
+            requests.splice(index, 1)[0].answer(data, statusCode, rejects);
             // Let the real HTTP parsing, merging and prefetch promise chains settle.
             await Bun.sleep(0);
         }
@@ -196,7 +198,7 @@ test("initializes the overlay once during window startup and preserves its click
     expect(p.view.visible).toBe(false);
     p.play(payload);
     p.emit("mpv.file-loaded");
-    await p.answer("introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
     p.emit("mpv.time-pos.changed");
     expect(p.view.content).toContain("Skip Intro");
     expect(p.view.clickable).toBe(false);
@@ -206,7 +208,7 @@ test("initializes the overlay once during window startup and preserves its click
     p.play(payload);
     p.properties.set("time-pos", 10);
     p.emit("mpv.file-loaded");
-    await p.answer("introdb.app", { intro: { start_sec: 0, end_sec: 90 } });
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 90 } });
     p.emit("mpv.time-pos.changed");
     p.click("intro");
     expect(p.properties.get("time-pos")).toBe(90.5);
@@ -337,7 +339,7 @@ test("HTTP skip results wait for a player event before touching the overlay", as
     p.emit("mpv.file-loaded");
     p.properties.set("pause", true);
     const callsBeforeReply = p.calls.length;
-    await p.answer("introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
     expect(p.calls.length).toBe(callsBeforeReply);
     expect(p.view.visible).toBe(false);
     p.emit("mpv.pause.changed");
@@ -372,18 +374,63 @@ test("chapter intros remain available synchronously without an HTTP reply", () =
     expect(p.properties.get("time-pos")).toBe(100.5);
 });
 
-test("HTTP next-episode results wait for a player event before touching the overlay", async () => {
-    const p = player();
-    p.preferences.set("addons", [{ name: "Example", manifestUrl: "https://addon.example/manifest.json", enabled: true }]);
+test("Skip Intro comes back every time the viewer rewinds before the intro", () => {
+    // Measured on a real file: the chapter says 50s, the opening itself starts at 48s.
+    const p = player([{ title: "Prologue", start: 0 }, { title: "Intro", start: 50 }, { title: "Part 1", start: 138 }]);
+    const at = (seconds: number) => {
+        p.properties.set("time-pos", seconds);
+        p.emit("mpv.time-pos.changed");
+        return p.view.visible;
+    };
     p.emit("iina.window-loaded");
     p.play(payload);
-    p.properties.set("time-pos", 1490);
     p.emit("mpv.file-loaded");
-    await p.answer("manifest.json", { name: "Example", resources: ["stream"], types: ["series"] });
-    const callsBeforeReply = p.calls.length;
-    await p.answer("/stream/", { streams: [{ url: "https://media.example/next.mkv", title: "Example.S01E02.1080p" }] });
-    expect(p.calls.length).toBe(callsBeforeReply);
+    for (let round = 0; round < 3; round++) {
+        expect(at(36)).toBe(false);
+        expect(at(48.1)).toBe(true);
+        expect(at(51)).toBe(true);
+        expect(p.view.content).toContain("Skip Intro");
+        expect(p.pointer("down", 1140, 108)).toBe(true);
+        expect(p.pointer("up", 1140, 108)).toBe(true);
+        expect(p.properties.get("time-pos")).toBe(138.5);
+        expect(at(138.5)).toBe(false);
+    }
+    // Rewinding while paused repaints as well.
+    p.properties.set("pause", true);
+    expect(at(60)).toBe(true);
+    expect(at(20)).toBe(false);
+});
+
+const manifest = { name: "Example", resources: ["stream"], types: ["series"] };
+const nextStream = (name = "next") => ({ streams: [{ url: `https://media.example/${name}.mkv`, title: "Example.S01E02.1080p" }] });
+const asked = (p: ReturnType<typeof player>, host: string) => p.requests.some((request) => request.url.includes(host));
+
+/** An hour-long episode with one addon, playing from the start. */
+function longEpisode() {
+    const p = player();
+    p.preferences.set("addons", [{ name: "Example", manifestUrl: "https://addon.example/manifest.json", enabled: true }]);
+    p.properties.set("duration", 3600);
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
     p.emit("mpv.time-pos.changed");
+    return p;
+}
+
+function moveTo(p: ReturnType<typeof player>, seconds: number) {
+    p.properties.set("time-pos", seconds);
+    p.advance(2000);
+    p.emit("mpv.time-pos.changed");
+}
+
+test("HTTP next-episode results wait for a player event before touching the overlay", async () => {
+    const p = longEpisode();
+    moveTo(p, 3430);
+    await p.answer("manifest.json", manifest);
+    const callsBeforeReply = p.calls.length;
+    await p.answer("/stream/", nextStream());
+    expect(p.calls.length).toBe(callsBeforeReply);
+    moveTo(p, 3590);
     expect(p.view.visible).toBe(true);
     expect(p.view.content).toContain("Next Episode");
     expect(p.pointer("down", 1140, 108)).toBe(true);
@@ -395,6 +442,185 @@ test("HTTP next-episode results wait for a player event before touching the over
     expect(p.calls.every((call) => call.context === "player")).toBe(true);
 });
 
+test("the next stream link is fetched near the end, so an hour-long episode cannot outlive it", async () => {
+    const p = longEpisode();
+    await Bun.sleep(0);
+    expect(asked(p, "manifest.json")).toBe(false);
+    p.advance(56 * 60_000);
+    moveTo(p, 3430);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", nextStream());
+    moveTo(p, 3590);
+    // One fetch serves the whole ending; ticks must not repeat it.
+    expect(asked(p, "/stream/")).toBe(false);
+    p.click("next");
+    expect(p.properties.get("path")).toBe("https://media.example/next.mkv");
+});
+
+test("credits that start early bring the fetch forward with them", async () => {
+    const p = longEpisode();
+    await p.answer("api.introdb.app", { outro: { start_sec: 3000, end_sec: 3250 } });
+    moveTo(p, 2850);
+    expect(asked(p, "manifest.json")).toBe(false);
+    moveTo(p, 2900);
+    expect(asked(p, "manifest.json")).toBe(true);
+});
+
+test("Next Episode pressed before its link arrives plays it on the player's own event", async () => {
+    const p = longEpisode();
+    moveTo(p, 3590);
+    p.click("next");
+    expect(p.view.visible).toBe(false);
+    await p.answer("manifest.json", manifest);
+    const callsBeforeReply = p.calls.length;
+    await p.answer("/stream/", nextStream());
+    expect(p.calls.length).toBe(callsBeforeReply);
+    expect(p.properties.get("path")).not.toContain("next.mkv");
+    moveTo(p, 3592);
+    expect(p.properties.get("path")).toBe("https://media.example/next.mkv");
+});
+
+test("a link that expired during a long pause is replaced instead of played or refused", async () => {
+    const p = longEpisode();
+    moveTo(p, 3590);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", nextStream("expired"));
+    p.properties.set("pause", true);
+    p.advance(45 * 60_000);
+    p.click("next");
+    expect(p.properties.get("path")).not.toContain("expired");
+    // Nothing moves while paused, and the reply is only acted on from a player event.
+    expect(p.properties.get("pause")).toBe(false);
+    await Bun.sleep(0);
+    await p.answer("/stream/", nextStream("renewed"));
+    moveTo(p, 3591);
+    expect(p.properties.get("path")).toBe("https://media.example/renewed.mkv");
+});
+
+test("Next Episode opens the stream list when no link can be found", async () => {
+    const p = longEpisode();
+    moveTo(p, 3590);
+    p.click("next");
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [] });
+    const shows = p.sidebar.shows;
+    moveTo(p, 3591);
+    expect(p.sidebar.shows).toBe(shows + 1);
+    expect(p.sidebarPosts.at(-1)?.name).toBe(MESSAGE_NAMES.ShowNextEpisode);
+});
+
+test("one addon that never answers cannot hold Next Episode", async () => {
+    const addons = ["fast", "hung"].map((name) => ({ name, manifestUrl: `https://${name}.example/manifest.json`, enabled: true }));
+    const p = longEpisode();
+    p.preferences.set("addons", addons);
+    moveTo(p, 3580);
+    p.click("next");
+    await p.answer("fast.example/manifest", manifest);
+    await p.answer("/stream/", nextStream());
+    moveTo(p, 3583);
+    expect(p.properties.get("path")).not.toContain("next.mkv");
+    p.advance(10_000);
+    moveTo(p, 3594);
+    expect(p.properties.get("path")).toBe("https://media.example/next.mkv");
+});
+
+test("Skip Outro lands on the scene after the credits, where Next Episode takes over", async () => {
+    const p = longEpisode();
+    await p.answer("api.introdb.app", { outro: { start_sec: 3480, end_sec: 3570 } });
+    moveTo(p, 3500);
+    expect(p.view.content).toContain("Skip Outro");
+    p.click("credits");
+    expect(p.properties.get("time-pos")).toBe(3570.5);
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Next Episode");
+});
+
+test("complete chapters still ask for the recap only a database can supply", async () => {
+    const p = player([
+        { title: "Scene", start: 0 }, { title: "Opening", start: 100 }, { title: "Episode", start: 190 },
+        { title: "Ending", start: 1300 }, { title: "Preview", start: 1390 }
+    ]);
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
+    await p.answer("api.introdb.app", { intro: { start_sec: 5, end_sec: 20 }, recap: { start_sec: 0, end_sec: 60 } });
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Skip Recap");
+    // The file's own opening still wins over the database's.
+    p.properties.set("time-pos", 110);
+    p.emit("mpv.time-pos.changed");
+    p.click("intro");
+    expect(p.properties.get("time-pos")).toBe(190.5);
+});
+
+test("TheIntroDB fills what IntroDB lacks and never overrides it", async () => {
+    const p = player();
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
+    await p.answer("theintrodb.org", {
+        intro: [{ start_ms: null, end_ms: 80_000 }], credits: [{ start_ms: 1_300_000, end_ms: 1_390_000 }]
+    });
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Skip Intro");
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
+    p.click("intro");
+    expect(p.properties.get("time-pos")).toBe(100.5);
+    p.properties.set("time-pos", 1350);
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Skip Outro");
+});
+
+test("TheIntroDB is asked by TVDB id only when it knows the show but not the episode's IMDb numbering", async () => {
+    const media = { ...payload.playbackContext.media, tvdbId: "123" };
+    const start = () => {
+        const p = player();
+        p.emit("iina.window-loaded");
+        p.play({ ...payload, playbackContext: { ...payload.playbackContext, media } });
+        p.emit("mpv.file-loaded");
+        const url = p.requests.find((request) => request.url.includes("theintrodb.org"))!.url;
+        expect(url).toContain("imdb_id=tt9999999&season=1&episode=1");
+        expect(url).toContain("duration_ms=1500000");
+        return p;
+    };
+    // IINA does not document whether an error status resolves or rejects.
+    for (const rejects of [false, true]) {
+        const known = start();
+        await known.answer("theintrodb.org", { error: "Failed to resolve episode mapping" }, 500, rejects);
+        await known.answer("theintrodb.org/v4/media?tvdb_id=123", { intro: [{ start_ms: 0, end_ms: 90_000 }] });
+        known.emit("mpv.time-pos.changed");
+        expect(known.view.content).toContain("Skip Intro");
+
+        // An unknown IMDb id can sit under a TVDB series that is a different show.
+        const unknown = start();
+        await unknown.answer("theintrodb.org", { error: "media not found", code: "media_not_found" }, 404, rejects);
+        expect(asked(unknown, "theintrodb.org")).toBe(false);
+
+        const limited = start();
+        await limited.answer("theintrodb.org", { error: "slow down" }, 429, rejects);
+        expect(asked(limited, "theintrodb.org")).toBe(false);
+    }
+});
+
+test("turning lookups off keeps every skip service unasked", () => {
+    const p = player();
+    p.preferences.set("skipSegments", false);
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
+    expect(p.requests.filter((request) => /introdb|aniskip/.test(request.url))).toEqual([]);
+});
+
+test("an implausible chapter does not block the interval a database has", async () => {
+    const p = player([{ title: "Intro", start: 0 }, { title: "Ending", start: 1300 }]);
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 90 } });
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Skip Intro");
+});
+
 test("late skip replies cannot touch the overlay after the window closes", async () => {
     const p = player();
     p.emit("iina.window-loaded");
@@ -402,7 +628,7 @@ test("late skip replies cannot touch the overlay after the window closes", async
     p.emit("mpv.file-loaded");
     p.emit("iina.window-will-close");
     const callsAfterClose = p.calls.length;
-    await p.answer("introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
+    await p.answer("api.introdb.app", { intro: { start_sec: 0, end_sec: 100 } });
     p.emit("mpv.time-pos.changed");
     p.emit("mpv.end-file");
     expect(p.calls.length).toBe(callsAfterClose);

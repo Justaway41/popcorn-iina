@@ -248,34 +248,59 @@ press, and survives stream-list redraws. `NowPlaying` settles the mark; a 60s we
 timeout clears a start that never completes. URLs remain in memory, never in DOM attributes.
 `ui/sidebar.css` disables the waiting animation for reduced-motion users.
 
-`src/ui/app.ts` posts a `PlayItem` message. `src/plugin/main.ts` validates the URL, replaces playback through mpv, applies the media title, restores progress, records local history, and scrobbles when Trakt is connected. mpv events drive progress, watched thresholds, intro/credit controls, EOF handling, and next-episode presentation. The prefetched next stream is chosen by `pickNextEpisodeStream`: cached-first (a stream that can start now outranks a better one that cannot), then the user's preferred audio and subtitle languages (`preferredAudio`/`preferredSubtitle` preferences, unknown language states neutral, never negative), then closest resolution to the current stream with higher quality winning ties. The prefetch is only played within `PREFETCH_FRESH_MS` (30 min) of its fetch, because debrid links expire - an older prefetch is dropped and the sidebar's fresh stream list for the next episode takes over instead.
+`src/ui/app.ts` posts a `PlayItem` message. `src/plugin/main.ts` validates the URL, replaces playback through mpv, applies the media title, restores progress, records local history, and scrobbles when Trakt is connected. mpv events drive progress, watched thresholds, intro/credit controls, EOF handling, and next-episode presentation. The prefetched next stream is chosen by `pickNextEpisodeStream`: cached-first (a stream that can start now outranks a better one that cannot), then the user's preferred audio and subtitle languages (`preferredAudio`/`preferredSubtitle` preferences, unknown language states neutral, never negative), then closest resolution to the current stream with higher quality winning ties.
+
+The next link is fetched when playback comes within `PREFETCH_LEAD_SEC` (120s) of the credits or the tail (`isNearEnd`), never when the episode starts: debrid links expire, and one fetched at the start was past `PREFETCH_FRESH_MS` (30 min) by the end of any longer episode, so Next Episode never played on hour-long shows. `updateNextEpisode` drives it from time-pos/pause events. The button is offered whenever a next episode exists; a press without a fresh link sets `nextRequestedAt`, fetches, and resumes if paused, because the reply may only be acted on from a player event. It waits for every addon up to `NEXT_REQUEST_WAIT_MS` (10s), then plays the best stream that has arrived, or opens the sidebar on the next episode's list when none has.
 
 ### Skip segments and next episode
 
 `src/plugin/intro.ts` owns the interval logic; `resolvePlaybackIntervals` in `src/plugin/main.ts`
 consults sources in order of trustworthiness, each filling only what the previous one left missing:
 
-1. **mpv chapters** named `intro`/`opening`/`op` and `ending`/`credits`/`outro`/`ed` — from the file
+1. **mpv chapters** (`INTRO_CHAPTERS`, `RECAP_CHAPTER`, `CREDITS_CHAPTER`) — from the file
    itself, so always preferred and never needs a network call.
 2. **AniSkip** — anime only, via a Kitsu→MAL mapping.
 3. **IntroDB** (`https://api.introdb.app/segments?imdb_id=&season=&episode=`) — covers live action.
    No API key. Keyed on the **series** IMDb id plus season and episode, all of which
    `PlaybackContext` already carries. It answers **200 with null segments** when it holds nothing,
    so an empty answer is normal and must never be treated as an error.
-4. **Tail fallback** — when no source supplied a credits interval, Next Episode appears in the last
+4. **TheIntroDB** (`https://api.theintrodb.org/v4/media`) — fills what IntroDB lacks; no API key,
+   30 requests per 10s. `buildTheIntroDbQueries` asks by IMDb id, then by `Media.tvdbId` only when
+   the show is known but the episode is not (5xx or `no_submissions`). Never fall through on
+   `media_not_found`: a TVDB id can name an older series, so Thousand-Year Blood War would get
+   original Bleach timings. `TVDB_SEASONS` maps that show to TVDB season 17 explicitly, checked
+   against IntroDB and AniSkip. It ranks below IntroDB because a third source sided with IntroDB
+   in 22 of 34 disagreements. Its usage terms were read only second hand (free clients allowed,
+   commercial use needs permission).
+5. **Tail fallback** — when no source supplied a credits interval, Next Episode appears in the last
    `NEXT_EPISODE_TAIL_SEC` seconds. It never widens a known credits interval, and is suppressed
    below `MIN_TAIL_DURATION_SEC` so short clips do not become one long tail.
+
+A chapter called `OP`/`Opening` beats one called `Intro`: releases marking both use `Intro` for the
+cold open, and skipping that skipped the episode. The last run of credits chapters wins. Every source is sanitized before it is merged, so a bad interval cannot block
+a good one, and the databases are asked unless the chapters already supply intro, recap and credits.
+
+**Skip Outro or Next Episode.** Credits with more than `POST_CREDITS_MIN_SEC` (10s) of file after
+them are an outro to skip, however close to the end; Next Episode takes over once they are passed.
+Credits that close the file offer Next Episode. The former 60s cutoff hid epilogues and previews:
+of 48 anime episodes measured in December 2026, 30 hold 10-60s behind the ending song.
 
 Measured IntroDB coverage over 36 episodes of 12 popular shows: intro 92%, outro 97%, **recap 14%**.
 Skip Recap is wired end to end, but the database rarely holds recap entries, so it seldom appears.
 
 `sanitizeSegments` in `src/plugin/intro.ts` is the boundary for bad interval data, whatever
-supplied it: nothing may end past the file duration, and an intro or recap must also be shorter
-than `MAX_SKIP_SEGMENT_SEC` and end before the closing `NEXT_EPISODE_TAIL_SEC`. A rip chaptered
+supplied it: nothing may end past the file duration - except credits, which are trimmed to it when
+they overrun by up to 60s, since databases time them against slightly longer cuts, and dropped when
+they start in the first half, which is an opening filed as credits - and an intro or recap must
+also be shorter than `MAX_SKIP_SEGMENT_SEC` and end before the closing `NEXT_EPISODE_TAIL_SEC`. A rip chaptered
 only `Intro` then `Credits` otherwise yields an interval spanning the whole episode, and skipping
 it lands on the end of the file - which reads as the episode simply ending. Credits legitimately
 run to the end and keep the duration rule alone. Overlay precedence is recap → intro → next,
 since a recap runs before the intro.
+
+Skip Intro appears `INTRO_LEAD_SEC` (3s) before the marked start, because markers run late: one
+file has a chapter at 50s for an opening that starts at 48s. The original Jellyfin Intro Skipper used 5s. The action depends only on the current
+position, so rewinding before the intro offers it again every time.
 
 Interval resolution and next-episode prefetch are gated on `activePlaybackContext`: a file this
 plugin did not start belongs to whatever opened it, and the overlay must not appear over another
@@ -302,7 +327,7 @@ the handler again.
 `com.apple.NSURLSession-delegate` queue, not the main queue. A 2026-10-02 playback-start crash
 report traced `JavascriptAPIHttp.request` through `JavascriptAPIOverlay.simpleMode` into
 `WKWebView.loadHTMLString`, which aborted inside WebKit. Initialization now happens at window
-startup; AniSkip/IntroDB replies and next-episode prefetch only store state. `mpv.time-pos.changed`
+startup; skip database replies and next-episode prefetch only store state. `mpv.time-pos.changed`
 and `mpv.pause.changed` paint it on IINA's main queue (including a paused seek or resume).
 Synchronous chapter results can paint in `mpv.file-loaded`. No timer or polling was added.
 Overlay updates are gated on `windowReady`, and playback revisions still reject stale replies.
@@ -325,6 +350,16 @@ Native synthetic-video checks on IINA 1.5 passed for Skip Intro and Next Episode
 pointer movement. The test used a separate temporary plugin and no user credentials; it was removed
 afterward. Long-running provider playback still needs user validation. The reported premature stop
 also had FFmpeg seek/MKV errors and early EOF; this overlay workaround does not repair bad stream data.
+
+IINA 1.5.2 ran the packaged bundle on 2026-12-23 in a temporary plugin copy with synthetic videos,
+a fake addon and the live skip databases: 21 of 21 checks passed for Skip Intro, Skip Outro, Next
+Episode, TVDB fallback, near-end fetch, an expired link after a pause, a slow addon and no stream.
+Presses went through the registered mouse handlers, not a physical click. It showed that IINA's
+`http` **rejects** on an error status, with `statusCode` and `text` on the rejection. A second run the
+same day used real cached streams of six episodes: Skip Intro, Skip Recap, Skip Outro and Next Episode all appeared and
+landed correctly. Playback often stalled after a jump, but bare IINA stalled on the same files too
+(4 of 6 jumps, Popcorn 5 of 6) while the video server delivered about 1 Mbit/s. Known gap: a
+second `playItem` within milliseconds of the first starting loses its context, so no controls show.
 
 Lookups are gated on the `skipSegments` preference (default **on**; `parseSkipSegments` treats an
 absent value as on so existing installs keep the feature). Per the security rules below, failures log
@@ -654,8 +689,8 @@ As of 2026-08-27:
   from "none answered" (its 15s per-addon timeout is superseded by the entry above); the recommendation card is gone (the overlay's Next Episode button is the way
   forward, and the sidebar still opens the next episode's fresh list at EOF); the prefetch is
   chosen by `pickNextEpisodeStream` (cached-first, then `preferredAudio`/`preferredSubtitle`,
-  then closest resolution) and played within 30 min of fetch, with an older prefetch dropping
-  to the sidebar list instead of failing in mpv.
+  then closest resolution) and fetched near the end of the episode; see
+  Playback and next episode.
 - Simkl was chosen over routing through a self-hosted CrossWatch instance after Trakt limited free
   accounts to one connected community app. The CrossWatch design is kept at
   `docs/superpowers/specs/2026-08-12-crosswatch-scrobble-design.md` and its implementation on the
@@ -712,9 +747,7 @@ Remove or revise current-state entries as soon as they are committed, verified, 
   most likely to carry the preferred audio. Cache still outranks language, by request.
   The overlay gained a fourth action, `credits` / Skip Outro. A credits interval used to mean
   Next Episode wherever it fell, so an anime ending song at 19:00 of a 24:00 episode offered to
-  leave an episode that still had a scene in it. Credits ending more than `NEXT_EPISODE_TAIL_SEC`
-  before the file ends are now an outro to seek past; only credits reaching the end of the file
-  mean the episode is over. An interval longer than `MAX_SKIP_SEGMENT_SEC` is bad data and is
+  leave an episode that still had a scene in it. The current rule is in the skip-segment section. An interval longer than `MAX_SKIP_SEGMENT_SEC` is bad data and is
   offered as neither. The tail fallback is no longer suppressed by the presence of credits, so an
   episode that plays on past its outro still offers Next Episode at the end.
   The next-episode pick now reads `current-tracks/audio/lang` and `current-tracks/sub/lang` and
@@ -764,9 +797,6 @@ Remove or revise current-state entries as soon as they are committed, verified, 
   `applyPlayingMarks` retoggles the class on the rows in place - rebuilding would discard the open
   tier and scroll position for a one-class change. Rows carry `data-release` only, never their
   URL: a stream URL can hold private debrid credentials and must not sit in the DOM.
-- Skip Outro no longer waits on `nextReady`. Seeking past an outro happens inside the file and
-  needs nothing loaded, but it sat behind the same guard as Next Episode, so an episode whose
-  next-episode prefetch had not finished offered neither control.
 - AniSkip is reached through AniList, not ani.zip, and is no longer gated on the item looking
   like anime. Two general defects were behind "no Skip Intro" on show after show, found by
   running the lookup chain over a corpus rather than fixing one title at a time:
@@ -787,10 +817,9 @@ Remove or revise current-state entries as soon as they are committed, verified, 
     the submitter's therefore answered 404: a 1443s Bleach file against a 1475s submission had
     an opening on record and showed nothing. The request now passes `episodeLength=0` for every
     submission and `parseAniSkipInterval` picks the nearest runtime, within
-    `ANISKIP_LENGTH_TOLERANCE_SEC`.
+    `RELEASE_LENGTH_TOLERANCE_SEC`.
   Coverage is still bounded by what the databases hold: Bleach TYBW seasons 2-4 answer 404 from
-  AniSkip under their correct ids and IntroDB has only season 1, so that show's later seasons
-  offer nothing and no client-side change can supply it. The corpus run that verified the chain
+  AniSkip under their correct ids and IntroDB has only season 1; TheIntroDB holds all four. The corpus run that verified the chain
   is recorded here; rerun something like it before touching this area again rather than testing
   on one title. Corpus, 2026-09-03, running the plugin's own functions against live services
   (`before` is the 2.5.0 chain: ani.zip's first-cour id and AniSkip filtered on exact runtime):
@@ -812,14 +841,11 @@ Remove or revise current-state entries as soon as they are committed, verified, 
   | One Piece | S21E40 | op | 21 absolute ep 930: op | - |
   | Breaking Bad, The Office, Game of Thrones, Severance | - | no mal id | not anime | intro+outro |
 
-  Skip Intro from some source: 13 of 14 anime episodes; the one miss is Bleach TYBW season 3,
-  which no database holds. Every "before" marked "season 1's" was wrong data that looked right.
-- AniSkip and IntroDB run together rather than one after the other. Chained, the anime id lookup
+  Skip Intro from some source: 13 of 14 anime episodes; the one miss was Bleach TYBW season 3,
+  which TheIntroDB has since covered. Every "before" marked "season 1's" was wrong data that looked right.
+- The skip databases run together rather than one after the other. Chained, the anime id lookup
   sat in front of IntroDB, so a slow or unreachable lookup withheld an intro IntroDB already had
-  and Skip Intro stopped appearing. Each source applies what it found as it arrives and fills
-  only what is still missing, so when both hold the same interval the first to answer wins
-  rather than the more trusted one; that ordering no longer matters because neither can block
-  the other.
+  and Skip Intro stopped appearing. `mergeSegments` then picks by trust, not by who answered first.
 - The overlay's Next Episode transitioned and IINA then died: that session's log ends with no
   `App will terminate`, and IINA stopped logging ~49s before the process went while mpv kept
   decoding, so its main thread froze. The cause is NOT established. A first theory blamed the
@@ -835,7 +861,7 @@ Remove or revise current-state entries as soon as they are committed, verified, 
   `releaseName` as well: it was set only on the sidebar's own click payload, so an episode the
   overlay started reported no release and its row could never be marked once the debrid link was
   reissued for the reloaded list.
-- Chapter names are matched by `INTRO_CHAPTER` and `CREDITS_CHAPTER` rather than an exact list.
+- Chapter names are matched by `INTRO_CHAPTERS` and `CREDITS_CHAPTER` rather than an exact list.
   `Ending Song`, `ED1`, and `NCOP` are ordinary in anime releases and were all missed, leaving
   files looking unchaptered. Matching stays anchored so `Endcard` and `Introduction` do not match.
 - Multi-cour anime reaches Simkl only when addressed by MAL id; see the Simkl section above.

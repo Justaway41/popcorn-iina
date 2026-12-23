@@ -38,7 +38,8 @@ import {
     parsePlayableStreams,
     normalizeLanguage,
     parseSkipSegments,
-    type Episode
+    type Episode,
+    type PlayableStream
 } from "../shared/stremio";
 import { pickNextEpisodeStream } from "../shared/stream-choice";
 import { mergeWatchHistory, type TraktScrobbleAction } from "../shared/trakt";
@@ -65,14 +66,20 @@ import { createIinaSimklClient } from "./simkl";
 import type { AnimeCourEpisode, SimklResumePoint, SimklUploadEpisode } from "../shared/simkl";
 import { createIinaTraktClient } from "./trakt";
 import {
+    buildTheIntroDbQueries,
     findChapterCredits,
     findChapterIntro,
+    findChapterRecap,
     getOverlayAction,
+    isNearEnd,
+    mergeSegments,
     parseAniSkipInterval,
     parseIntroDbSegment,
+    parseTheIntroDbSegments,
     sanitizeSegments,
     seasonEpisodeCounts,
     type IntroInterval,
+    type PlaybackSegments,
     type OverlayAction
 } from "./intro";
 import { createPlistSafeStore, parseLanguagePreference } from "./preferences";
@@ -128,10 +135,19 @@ let overlayAction: OverlayAction | null = null;
 let overlayVisible = false;
 let overlayLabel = "";
 let overlayHandlerRegistered = false;
+let nextEpisode: Episode | null = null;
 let prefetchedNextEpisode: PlayItemPayload | null = null;
 let prefetchedNextEpisodeAt = 0;
-/** Debrid links can expire within the hour; past this the sidebar picks a fresh one instead. */
+let nextFetchStartedAt = Number.NEGATIVE_INFINITY;
+let nextFetchInFlight = false;
+/** When Next Episode was pressed without a usable link; null when nothing is waiting. */
+let nextRequestedAt: number | null = null;
+/** Debrid links can expire within the hour; past this the link is fetched again. */
 const PREFETCH_FRESH_MS = 30 * 60_000;
+/** How long before the credits the link is fetched: ahead of the button, and still new. */
+const PREFETCH_LEAD_SEC = 120;
+/** How long a press waits for every addon before settling for what has arrived. */
+const NEXT_REQUEST_WAIT_MS = 10_000;
 const addonManifests = new Map<string, Promise<AddonManifest>>();
 
 function setPlayerUIHidden(hidden: boolean): void {
@@ -386,18 +402,23 @@ function handleEndFile(): void {
         return;
     }
 
-    const nextEpisode = findNextEpisode(context.episodes, context.episode);
-    if (!nextEpisode) {
-        return;
-    }
+    const next = findNextEpisode(context.episodes, context.episode);
+    if (next) openEpisodeList(context, next);
+}
 
-    showSidebar();
+/** Moves the sidebar to an episode's own stream list. */
+function postEpisodeList(context: PlaybackContext, episode: Episode): void {
     sidebar.postMessage(MESSAGE_NAMES.ShowNextEpisode, {
         media: context.media,
-        episode: nextEpisode,
+        episode,
         episodes: context.episodes,
         resolution: context.resolution
     });
+}
+
+function openEpisodeList(context: PlaybackContext, episode: Episode): void {
+    showSidebar();
+    postEpisodeList(context, episode);
 }
 
 function clearIntro(): void {
@@ -409,8 +430,12 @@ function clearIntro(): void {
     introInterval = null;
     recapInterval = null;
     creditsInterval = null;
+    nextEpisode = null;
     prefetchedNextEpisode = null;
     prefetchedNextEpisodeAt = 0;
+    nextFetchStartedAt = Number.NEGATIVE_INFINITY;
+    nextFetchInFlight = false;
+    nextRequestedAt = null;
     overlayAction = null;
     // Force the hide through rather than trusting the cached flag: the overlay belongs to the
     // window, and a file change must never leave a stale control from the previous one.
@@ -489,31 +514,62 @@ function handleOverlayAction(data: unknown): void {
         seekToSeconds(end);
         return;
     }
-    if (requested === "next" && prefetchedNextEpisode) {
-        const next = prefetchedNextEpisode;
-        const fresh = isPrefetchFresh(prefetchedNextEpisodeAt, Date.now(), PREFETCH_FRESH_MS);
-        prefetchedNextEpisode = null;
-        prefetchedNextEpisodeAt = 0;
-        // Move the sidebar with the player. Only the end of a file did this, so skipping ahead
-        // from the overlay left the stream list on the episode that just finished, and the next
-        // stream picked there would have been for the wrong episode.
-        const context = next.playbackContext;
-        if (context.episode) {
-            sidebar.postMessage(MESSAGE_NAMES.ShowNextEpisode, {
-                media: context.media,
-                episode: context.episode,
-                episodes: context.episodes,
-                resolution: context.resolution
-            });
-        }
-        if (!fresh) {
-            // The link was generated when this episode started and may be long expired; playing
-            // it blind fails in mpv. The sidebar is already opening the next episode's fresh
-            // stream list, so hand the choice back to the user instead.
-            core.osd("Stream link expired - pick a stream for the next episode.");
+    if (requested === "next" && nextEpisode) {
+        if (!nextFetchInFlight && hasFreshNextEpisode()) {
+            playNextEpisode();
             return;
         }
-        playItem(next);
+        // The link is late or expired. Fetch one and act on it from a player event: the reply
+        // arrives on IINA's URLSession queue, where touching the overlay crashes. Those events
+        // stop while paused, and pressing Next Episode is a request to carry on anyway.
+        nextRequestedAt = Date.now();
+        core.osd("Getting the next episode...");
+        if (!nextFetchInFlight) void prefetchNextEpisode(playbackRevision);
+        if (mpv.getFlag("pause")) mpv.set("pause", false);
+        updateIntroOverlay();
+    }
+}
+
+function hasFreshNextEpisode(): boolean {
+    return prefetchedNextEpisode !== null &&
+        isPrefetchFresh(prefetchedNextEpisodeAt, Date.now(), PREFETCH_FRESH_MS);
+}
+
+function playNextEpisode(): void {
+    const next = prefetchedNextEpisode;
+    if (!next) return;
+    // Move the sidebar with the player. Only the end of a file did this, so skipping ahead
+    // from the overlay left the stream list on the episode that just finished, and the next
+    // stream picked there would have been for the wrong episode.
+    if (next.playbackContext.episode) postEpisodeList(next.playbackContext, next.playbackContext.episode);
+    playItem(next);
+}
+
+/**
+ * Runs on player events. Fetches the next episode's link as the end approaches - fetched when the
+ * episode started, it had expired by the end of anything longer than half an hour - and settles a
+ * press that had to wait for one.
+ */
+function updateNextEpisode(): void {
+    const context = activePlaybackContext;
+    if (!windowReady || isReplacingPlayback || !context || !nextEpisode) return;
+    const now = Date.now();
+    if (nextRequestedAt !== null) {
+        if (nextFetchInFlight && now - nextRequestedAt < NEXT_REQUEST_WAIT_MS) return;
+        nextRequestedAt = null;
+        if (hasFreshNextEpisode()) {
+            playNextEpisode();
+        } else {
+            core.osd("Pick a stream for the next episode.");
+            openEpisodeList(context, nextEpisode);
+        }
+        return;
+    }
+    // Measured from the attempt, not the result, so a fetch that found nothing is not repeated
+    // on every tick; pressing the button still tries again.
+    if (!nextFetchInFlight && now - nextFetchStartedAt >= PREFETCH_FRESH_MS &&
+        isNearEnd(mpv.getNumber("time-pos"), creditsInterval, mpv.getNumber("duration"), PREFETCH_LEAD_SEC)) {
+        void prefetchNextEpisode(playbackRevision);
     }
 }
 
@@ -559,7 +615,7 @@ function updateIntroOverlay(): void {
     const action = getOverlayAction(
         mpv.getNumber("time-pos"),
         { intro: introInterval, recap: recapInterval, credits: creditsInterval },
-        prefetchedNextEpisode !== null,
+        nextEpisode !== null && nextRequestedAt === null,
         mpv.getNumber("duration")
     );
     if (action === overlayAction) return;
@@ -579,34 +635,31 @@ function updateSubtitles(): void {
 
 function handleTimePositionChanged(): void {
     updateSubtitles();
+    updateNextEpisode();
     updateIntroOverlay();
     updatePlaybackMonitoring();
 }
 
-interface SegmentSources {
-    intro: IntroInterval | null;
-    recap: IntroInterval | null;
-    credits: IntroInterval | null;
-}
-
 /**
- * Sources are consulted in order of trustworthiness and only fill what the previous one left
- * missing: chapters come from the file itself, AniSkip covers anime, IntroDB covers live action.
+ * Sources in order of trust, each filling only what the ones before it lack: chapters come from
+ * the file itself, AniSkip matches anime by runtime, IntroDB covers everything, and TheIntroDB
+ * covers its gaps - where the two disagreed, a third source sided with IntroDB twice as often.
+ * Each is sanitized before merging, so an implausible interval cannot hold a good one's place.
  */
 async function resolvePlaybackIntervals(revision: number): Promise<void> {
     const duration = mpv.getNumber("duration");
     const chapters = core.getChapters();
-    const found: SegmentSources = {
+    const inFile = sanitizeSegments({
         intro: findChapterIntro(chapters),
-        recap: null,
+        recap: findChapterRecap(chapters),
         credits: findChapterCredits(chapters, duration)
-    };
+    }, duration);
     if (!isCurrentRequest(revision, playbackRevision)) return;
-    applySegments(found, duration);
+    applySegments(inFile);
     // Chapters are available synchronously in the file-loaded event. HTTP replies only store
     // intervals; time-pos/pause events render them on IINA's main queue.
     updateIntroOverlay();
-    if (found.intro && found.credits) return;
+    if (inFile.intro && inFile.recap && inFile.credits) return;
 
     const context = activePlaybackContext;
     const episode = context?.episode;
@@ -617,26 +670,23 @@ async function resolvePlaybackIntervals(revision: number): Promise<void> {
     // `series`, so anime opened through it never reached AniSkip at all. The title lookup is
     // itself the anime test, since AniList knows no live-action title.
     //
-    // The two run together rather than one after the other. Chained, a slow or unreachable anime
+    // They run together rather than one after the other. Chained, a slow or unreachable anime
     // lookup withheld IntroDB's answer as well, and the Skip Intro it already had never appeared.
-    const merge = (part: PartialSegments | null): void => {
+    const none: PlaybackSegments = { intro: null, recap: null, credits: null };
+    const sources = [inFile, none, none, none];
+    const store = (rank: number) => (part: PlaybackSegments | null): void => {
         if (!part || !isCurrentRequest(revision, playbackRevision)) return;
-        found.intro = found.intro || part.intro;
-        found.recap = found.recap || (part.recap ?? null);
-        found.credits = found.credits || part.credits;
-        applySegments(found, duration);
+        sources[rank] = sanitizeSegments(part, duration);
+        applySegments(mergeSegments(sources));
     };
     await Promise.all([
-        loadAniSkipSegments(revision, context, episode, duration).then(merge),
-        loadIntroDbSegments(revision, context.media.imdbId, episode).then(merge)
+        // AniSkip is not asked for recaps, so it has nothing to add to a complete pair.
+        inFile.intro && inFile.credits
+            ? null
+            : loadAniSkipSegments(revision, context, episode, duration).then(store(1)),
+        loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(2)),
+        loadTheIntroDbSegments(revision, context, episode, duration).then(store(3))
     ]);
-}
-
-/** What a single source found; only IntroDB reports recaps. */
-interface PartialSegments {
-    intro: IntroInterval | null;
-    recap?: IntroInterval | null;
-    credits: IntroInterval | null;
 }
 
 /**
@@ -653,11 +703,10 @@ function seekToSeconds(seconds: number): void {
     }
 }
 
-function applySegments(found: SegmentSources, duration: number): void {
-    const segments = sanitizeSegments(found, duration);
-    introInterval = segments.intro;
-    recapInterval = segments.recap;
-    creditsInterval = segments.credits;
+function applySegments(found: PlaybackSegments): void {
+    introInterval = found.intro;
+    recapInterval = found.recap;
+    creditsInterval = found.credits;
 }
 
 async function loadAniSkipSegments(
@@ -665,7 +714,7 @@ async function loadAniSkipSegments(
     context: PlaybackContext,
     episode: Episode,
     duration: number
-): Promise<{ intro: IntroInterval | null; credits: IntroInterval | null } | null> {
+): Promise<PlaybackSegments | null> {
     try {
         const target = await anime.resolveEpisode(context, episode);
         if (!target || !isCurrentRequest(revision, playbackRevision)) return null;
@@ -682,6 +731,7 @@ async function loadAniSkipSegments(
         const runtime = Number.isFinite(duration) && duration > 0 ? duration : 0;
         return {
             intro: parseAniSkipInterval(data, "op", runtime),
+            recap: null,
             credits: parseAniSkipInterval(data, "ed", runtime)
         };
     } catch (error) {
@@ -698,7 +748,7 @@ async function loadIntroDbSegments(
     revision: number,
     imdbId: string,
     episode: Episode
-): Promise<SegmentSources | null> {
+): Promise<PlaybackSegments | null> {
     if (!isImdbId(imdbId) || !(episode.season >= 1) || !(episode.episode >= 1)) return null;
     try {
         const data = await json.getJson(
@@ -712,6 +762,49 @@ async function loadIntroDbSegments(
             recap: parseIntroDbSegment(data, "recap"),
             credits: parseIntroDbSegment(data, "outro")
         };
+    } catch (error) {
+        // Log the failure only; the id and URL identify what is being watched.
+        logDebug("Popcorn: Segment lookup failed:", formatError(error));
+        return null;
+    }
+}
+
+/**
+ * TheIntroDB is asked by IMDb id first. When it knows the show but cannot place the episode, the
+ * TVDB id settles it; when it does not know the IMDb id at all, the TVDB id may name a different
+ * show, so the answer is taken as "nothing here".
+ */
+async function loadTheIntroDbSegments(
+    revision: number,
+    context: PlaybackContext,
+    episode: Episode,
+    duration: number
+): Promise<PlaybackSegments | null> {
+    const runtime = Number.isFinite(duration) && duration > 0 ? duration : 0;
+    const cut = runtime > 0 ? `&duration_ms=${Math.round(runtime * 1000)}` : "";
+    try {
+        for (const query of buildTheIntroDbQueries(context.media, episode, context.episodes)) {
+            // IINA does not document whether an error status resolves or rejects, and which error
+            // it was decides what happens next, so both are read the same way.
+            const response = await http.get(
+                `https://api.theintrodb.org/v4/media?${query}${cut}&details=true`,
+                { params: {}, headers: { Accept: "application/json" }, data: {} }
+            ).catch((error: unknown) => {
+                if (typeof (error as { statusCode?: unknown } | null)?.statusCode === "number") {
+                    return error as IINA.HTTPResponse;
+                }
+                throw error;
+            });
+            if (!isCurrentRequest(revision, playbackRevision)) return null;
+            const data = safeJson(response.data ?? response.text);
+            if (response.statusCode >= 200 && response.statusCode < 300) {
+                return parseTheIntroDbSegments(data, runtime);
+            }
+            const unplaced = response.statusCode >= 500 || (response.statusCode === 404 &&
+                (data as { code?: unknown } | null)?.code === "no_submissions");
+            if (!unplaced) return null;
+        }
+        return null;
     } catch (error) {
         // Log the failure only; the id and URL identify what is being watched.
         logDebug("Popcorn: Segment lookup failed:", formatError(error));
@@ -748,10 +841,18 @@ function playingTrackLanguage(track: "audio" | "sub"): string {
 
 async function prefetchNextEpisode(revision: number): Promise<void> {
     const context = activePlaybackContext;
-    const current = context?.episode;
-    if (!context || !current) return;
-    const next = findNextEpisode(context.episodes, current);
-    if (!next) return;
+    const next = nextEpisode;
+    if (!context || !next) return;
+    nextFetchInFlight = true;
+    nextFetchStartedAt = Date.now();
+    // Only stores the pick; player events act on it.
+    const store = (streams: PlayableStream[]): void => {
+        if (!isCurrentRequest(revision, playbackRevision)) return;
+        const stream = pickNextStream(context, streams);
+        if (!stream) return;
+        prefetchedNextEpisode = buildNextEpisodeItem(context, next, stream);
+        prefetchedNextEpisodeAt = Date.now();
+    };
 
     try {
         const result = await loadEnabledAddonStreams(
@@ -759,41 +860,49 @@ async function prefetchNextEpisode(revision: number): Promise<void> {
             loadAddonManifest,
             async (addon) => parsePlayableStreams(await json.getJson(
                 buildStremioStreamUrl(addon.manifestUrl, context.media.type, next.id)
-            ))
+            )),
+            { onProgress: (partial) => store(partial.streams) }
         );
-        if (!isCurrentRequest(revision, playbackRevision)) return;
-        // The overlay button plays this without asking, so it follows what is actually playing
-        // first and the standing settings only where the file says nothing, and prefers streams
-        // that can start now.
-        const stream = pickNextEpisodeStream(result.streams, {
-            previousResolution: context.resolution || "",
-            previousRelease: playingReleaseName(),
-            showTitle: context.media.name,
-            preferredAudio: playingTrackLanguage("audio") ||
-                parseLanguagePreference(preferences.get("preferredAudio")),
-            preferredSubtitle: playingTrackLanguage("sub") ||
-                parseLanguagePreference(preferences.get("preferredSubtitle"))
-        });
-        if (!stream) return;
-        prefetchedNextEpisode = {
-            url: stream.url,
-            // Without this the overlay's own playback reports no release, and the sidebar has
-            // nothing to match its rows against once the debrid link is reissued.
-            releaseName: stream.rawTitle,
-            ...(stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {}),
-            title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` +
-                `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
-            playbackContext: {
-                media: context.media,
-                episode: next,
-                episodes: context.episodes,
-                resolution: stream.resolution
-            }
-        };
-        prefetchedNextEpisodeAt = Date.now();
+        store(result.streams);
     } catch (error) {
         logDebug("Popcorn: Next episode prefetch failed:", formatError(error));
+    } finally {
+        if (isCurrentRequest(revision, playbackRevision)) nextFetchInFlight = false;
     }
+}
+
+/**
+ * The overlay button plays this without asking, so it follows what is actually playing first and
+ * the standing settings only where the file says nothing, and prefers streams that can start now.
+ */
+function pickNextStream(context: PlaybackContext, streams: PlayableStream[]): PlayableStream | null {
+    return pickNextEpisodeStream(streams, {
+        previousResolution: context.resolution || "",
+        previousRelease: playingReleaseName(),
+        showTitle: context.media.name,
+        preferredAudio: playingTrackLanguage("audio") ||
+            parseLanguagePreference(preferences.get("preferredAudio")),
+        preferredSubtitle: playingTrackLanguage("sub") ||
+            parseLanguagePreference(preferences.get("preferredSubtitle"))
+    });
+}
+
+function buildNextEpisodeItem(context: PlaybackContext, next: Episode, stream: PlayableStream): PlayItemPayload {
+    return {
+        url: stream.url,
+        // Without this the overlay's own playback reports no release, and the sidebar has
+        // nothing to match its rows against once the debrid link is reissued.
+        releaseName: stream.rawTitle,
+        ...(stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {}),
+        title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` +
+            `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
+        playbackContext: {
+            media: context.media,
+            episode: next,
+            episodes: context.episodes,
+            resolution: stream.resolution
+        }
+    };
 }
 
 async function loadAddonManifest(addon: StremioAddon): Promise<AddonManifest> {
@@ -1063,8 +1172,9 @@ event.on("mpv.file-loaded", () => {
     // A file this plugin did not start belongs to whatever opened it, so no skip controls and no
     // next-episode prefetch: the overlay is Popcorn's and must not sit over another plugin's playback.
     if (!activePlaybackContext) return;
+    const { episode, episodes } = activePlaybackContext;
+    nextEpisode = episode ? findNextEpisode(episodes, episode) : null;
     void resolvePlaybackIntervals(revision);
-    void prefetchNextEpisode(revision);
     const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
     if (language) {
         try {
@@ -1082,6 +1192,7 @@ event.on("mpv.file-loaded", () => {
 event.on("mpv.pause.changed", () => {
     if (isReplacingPlayback) return;
     updateSubtitles();
+    updateNextEpisode();
     updateIntroOverlay();
     if (mpv.getFlag("pause")) checkpointPlayback();
     else sendScrobble("start", mpv.getNumber("percent-pos"));

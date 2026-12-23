@@ -447,7 +447,8 @@
       ...getString2(item.sourceManifestUrl) ? { sourceManifestUrl: getString2(item.sourceManifestUrl) } : {},
       ...getString2(item.providerId) ? { providerId: getString2(item.providerId) } : {},
       ...getString2(item.providerType) ? { providerType: getString2(item.providerType) } : {},
-      ...getString2(item.malId) ? { malId: getString2(item.malId) } : {}
+      ...getString2(item.malId) ? { malId: getString2(item.malId) } : {},
+      ...getString2(item.tvdbId) ? { tvdbId: getString2(item.tvdbId) } : {}
     };
   }
   function historyContextId(context) {
@@ -545,6 +546,7 @@
         return [];
       }
       const imdbId = firstImdbId(item?.imdb_id, id, getRecord3(item?.behaviorHints)?.defaultVideoId);
+      const tvdbId = getStringOrNumber(item?.tvdb_id);
       return [{
         id,
         imdbId,
@@ -555,7 +557,8 @@
         sourceManifestUrl: source.manifestUrl,
         providerId: id,
         providerType,
-        malId: getStringOrNumber(item?.mal_id)
+        malId: getStringOrNumber(item?.mal_id),
+        .../^\d+$/.test(tvdbId) ? { tvdbId } : {}
       }];
     });
   }
@@ -1473,22 +1476,46 @@
   // src/plugin/intro.ts
   var NEXT_EPISODE_TAIL_SEC = 60;
   var MIN_TAIL_DURATION_SEC = 300;
-  var INTRO_CHAPTER = /^(?:intro|opening|avant)\b|^(?:nc)?op\s*\d*$/i;
-  var CREDITS_CHAPTER = /^(?:ending|credits|outro|end\s*credits)\b|^(?:nc)?ed\s*\d*$/i;
+  var POST_CREDITS_MIN_SEC = 10;
+  var INTRO_LEAD_SEC = 3;
+  var CREDITS_OVERRUN_TOLERANCE_SEC = 60;
+  var INTRO_CHAPTERS = [
+    /^(?:opening|abertura|title\s+(?:credits|sequence))\b|^(?:nc)?op\s*\d*$/i,
+    /^intro\b/i
+  ];
+  var CREDITS_CHAPTER = /^(?:ending|credits|outro|end\s*credits|encerramento)\b|^(?:nc)?ed\s*\d*$/i;
+  var RECAP_CHAPTER = /^recap\b/i;
   function findChapterIntro(chapters) {
-    return findChapterInterval(chapters, INTRO_CHAPTER);
+    const sorted = sortChapters(chapters);
+    const names = INTRO_CHAPTERS.find((pattern) => sorted.some((chapter) => pattern.test(chapter.title.trim())));
+    return names ? chapterInterval(sorted, sorted.findIndex((chapter) => names.test(chapter.title.trim()))) : null;
+  }
+  function findChapterRecap(chapters) {
+    const sorted = sortChapters(chapters);
+    return chapterInterval(sorted, sorted.findIndex((chapter) => RECAP_CHAPTER.test(chapter.title.trim())));
   }
   function findChapterCredits(chapters, duration) {
-    return findChapterInterval(chapters, CREDITS_CHAPTER, Number.isFinite(duration) && duration > 0 ? duration : null);
+    const known = Number.isFinite(duration) && duration > 0;
+    const sorted = sortChapters(chapters);
+    const isCredits = (chapter) => Boolean(chapter && CREDITS_CHAPTER.test(chapter.title.trim()));
+    const last = sorted.map(isCredits).lastIndexOf(true);
+    let first = last;
+    while (isCredits(sorted[first - 1]))
+      first -= 1;
+    if (last === -1)
+      return null;
+    const interval = chapterInterval(sorted, last, known ? duration : null);
+    return interval && { start: sorted[first].start, end: interval.end };
   }
-  function findChapterInterval(chapters, names, fallbackEnd = null) {
-    const sorted = chapters.filter((chapter) => Number.isFinite(chapter.start)).sort((a, b) => a.start - b.start);
-    const index = sorted.findIndex((chapter) => names.test(chapter.title.trim()));
+  function sortChapters(chapters) {
+    return chapters.filter((chapter) => Number.isFinite(chapter.start)).sort((a, b) => a.start - b.start);
+  }
+  function chapterInterval(sorted, index, fallbackEnd = null) {
     if (index === -1)
       return null;
-    const next = sorted.slice(index + 1).find((chapter) => chapter.start > sorted[index].start);
-    const end = next?.start ?? fallbackEnd;
-    return end !== null && end > sorted[index].start ? { start: sorted[index].start, end } : null;
+    const { start } = sorted[index];
+    const end = sorted.slice(index + 1).find((chapter) => chapter.start > start)?.start ?? fallbackEnd;
+    return end !== null && end > start ? { start, end } : null;
   }
   function parseKitsuMalId(value) {
     const data = record(value)?.data;
@@ -1506,7 +1533,7 @@
   }
   var ANIME_SERIES_FORMATS = new Set(["TV", "TV_SHORT", "ONA"]);
   var SEASON_SNAP_TOLERANCE = 2;
-  var ANISKIP_LENGTH_TOLERANCE_SEC = 60;
+  var RELEASE_LENGTH_TOLERANCE_SEC = 60;
   function normalizeTitle(value) {
     return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   }
@@ -1647,7 +1674,7 @@
         continue;
       const length = numberValue(item.episodeLength);
       const distance = duration > 0 && length !== null ? Math.abs(length - duration) : 0;
-      if (distance > ANISKIP_LENGTH_TOLERANCE_SEC)
+      if (distance > RELEASE_LENGTH_TOLERANCE_SEC)
         continue;
       if (!best || distance < best.distance)
         best = { interval: { start, end }, distance };
@@ -1660,6 +1687,52 @@
     const end = numberValue(segment?.end_sec);
     return start !== null && end !== null && start >= 0 && start < end ? { start, end } : null;
   }
+  function parseTheIntroDbSegments(value, duration) {
+    const response = record(value);
+    const known = Number.isFinite(duration) && duration > 0;
+    const length = numberValue(response?.group_duration_ms);
+    const otherEdit = known && length !== null && length > 0 && Math.abs(length / 1000 - duration) > RELEASE_LENGTH_TOLERANCE_SEC;
+    const usable = (type) => {
+      const segments = response?.[type];
+      if (otherEdit || !Array.isArray(segments))
+        return [];
+      return segments.flatMap((item) => {
+        const segment = record(item);
+        if (!segment)
+          return [];
+        const start = segment.start_ms === null ? 0 : numberValue(segment.start_ms);
+        const end = segment.end_ms === null ? known ? duration * 1000 : null : numberValue(segment.end_ms);
+        return start !== null && end !== null && start >= 0 && start < end ? [{ start: start / 1000, end: end / 1000 }] : [];
+      });
+    };
+    return {
+      intro: usable("intro")[0] ?? null,
+      recap: usable("recap")[0] ?? null,
+      credits: usable("credits").sort((a, b) => b.start - a.start)[0] ?? null
+    };
+  }
+  var TVDB_SEASONS = {
+    tt14986406: { tvdbId: "74796", season: 17 }
+  };
+  function buildTheIntroDbQueries(media, current, episodes) {
+    const { season, episode } = current;
+    if (!/^tt\d+$/.test(media.imdbId) || !(season >= 1) || !(episode >= 1))
+      return [];
+    const known = TVDB_SEASONS[media.imdbId];
+    if (known) {
+      const before = seasonEpisodeCounts(episodes).reduce((total, entry) => entry.season < season ? total + entry.count : total, 0);
+      return [`tvdb_id=${known.tvdbId}&season=${known.season}&episode=${before + episode}`];
+    }
+    const at = `season=${season}&episode=${episode}`;
+    return [
+      `imdb_id=${media.imdbId}&${at}`,
+      ...media.tvdbId && /^\d+$/.test(media.tvdbId) ? [`tvdb_id=${media.tvdbId}&${at}`] : []
+    ];
+  }
+  function mergeSegments(sources) {
+    const pick = (type) => sources.find((source) => source[type])?.[type] ?? null;
+    return { intro: pick("intro"), recap: pick("recap"), credits: pick("credits") };
+  }
   function isInsideIntro(time, interval) {
     return Boolean(interval && Number.isFinite(time) && time >= interval.start && time < interval.end);
   }
@@ -1670,24 +1743,35 @@
       return false;
     return time >= duration - NEXT_EPISODE_TAIL_SEC;
   }
-  function getOverlayAction(time, segments, nextReady, duration = 0) {
+  function getOverlayAction(time, segments, hasNext, duration = 0) {
     if (isInsideIntro(time, segments.recap))
       return "recap";
-    if (isInsideIntro(time, segments.intro))
+    const intro = segments.intro;
+    if (intro && isInsideIntro(time, { start: intro.start - INTRO_LEAD_SEC, end: intro.end }))
       return "intro";
     const credits = segments.credits;
+    if (credits && time < credits.start)
+      return null;
     if (credits && isInsideIntro(time, credits)) {
-      if (!endsEpisode(credits, duration)) {
-        return credits.end - credits.start <= MAX_SKIP_SEGMENT_SEC ? "credits" : null;
+      if (hasSceneAfter(credits, duration) && credits.end - credits.start <= MAX_SKIP_SEGMENT_SEC) {
+        return "credits";
       }
-      return nextReady ? "next" : null;
+      return hasNext && endsEpisode(credits, duration) ? "next" : null;
     }
-    return nextReady && isInsideTail(time, duration) ? "next" : null;
+    return hasNext && isInsideTail(time, duration) ? "next" : null;
+  }
+  function hasSceneAfter(credits, duration) {
+    return Number.isFinite(duration) && duration - credits.end > POST_CREDITS_MIN_SEC;
   }
   function endsEpisode(credits, duration) {
     if (!Number.isFinite(duration) || duration <= 0)
       return true;
     return credits.end > duration - NEXT_EPISODE_TAIL_SEC;
+  }
+  function isNearEnd(time, credits, duration, leadSec) {
+    if (!Number.isFinite(time) || !Number.isFinite(duration) || duration <= 0)
+      return false;
+    return time >= Math.min(credits?.start ?? duration, duration - NEXT_EPISODE_TAIL_SEC) - leadSec;
   }
   function record(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
@@ -1702,13 +1786,22 @@
   function sanitizeSegments(found, duration) {
     const known = Number.isFinite(duration) && duration > 0;
     const inFile = (interval) => interval && (!known || interval.end <= duration) ? interval : null;
+    const closing = (interval) => {
+      if (!interval || !known)
+        return interval;
+      if (interval.start < duration / 2)
+        return null;
+      if (interval.start >= duration || interval.end > duration + CREDITS_OVERRUN_TOLERANCE_SEC)
+        return null;
+      return { start: interval.start, end: Math.min(interval.end, duration) };
+    };
     const skippable = (interval) => {
       const inside = inFile(interval);
       if (!inside || inside.end - inside.start > MAX_SKIP_SEGMENT_SEC)
         return null;
       return !known || inside.end <= duration - NEXT_EPISODE_TAIL_SEC ? inside : null;
     };
-    return { intro: skippable(found.intro), recap: skippable(found.recap), credits: inFile(found.credits) };
+    return { intro: skippable(found.intro), recap: skippable(found.recap), credits: closing(found.credits) };
   }
 
   // src/plugin/anime.ts
@@ -3467,9 +3560,15 @@
   var overlayVisible = false;
   var overlayLabel = "";
   var overlayHandlerRegistered = false;
+  var nextEpisode = null;
   var prefetchedNextEpisode = null;
   var prefetchedNextEpisodeAt = 0;
+  var nextFetchStartedAt = Number.NEGATIVE_INFINITY;
+  var nextFetchInFlight = false;
+  var nextRequestedAt = null;
   var PREFETCH_FRESH_MS = 30 * 60000;
+  var PREFETCH_LEAD_SEC = 120;
+  var NEXT_REQUEST_WAIT_MS = 1e4;
   var addonManifests = new Map;
   function setPlayerUIHidden(hidden) {
     const label = global.getLabel();
@@ -3684,17 +3783,21 @@
     if (!offerNextEpisode || !context?.episode) {
       return;
     }
-    const nextEpisode = findNextEpisode(context.episodes, context.episode);
-    if (!nextEpisode) {
-      return;
-    }
-    showSidebar();
+    const next = findNextEpisode(context.episodes, context.episode);
+    if (next)
+      openEpisodeList(context, next);
+  }
+  function postEpisodeList(context, episode) {
     sidebar.postMessage(MESSAGE_NAMES.ShowNextEpisode, {
       media: context.media,
-      episode: nextEpisode,
+      episode,
       episodes: context.episodes,
       resolution: context.resolution
     });
+  }
+  function openEpisodeList(context, episode) {
+    showSidebar();
+    postEpisodeList(context, episode);
   }
   function clearIntro() {
     overlayInput.cancel();
@@ -3705,8 +3808,12 @@
     introInterval = null;
     recapInterval = null;
     creditsInterval = null;
+    nextEpisode = null;
     prefetchedNextEpisode = null;
     prefetchedNextEpisodeAt = 0;
+    nextFetchStartedAt = Number.NEGATIVE_INFINITY;
+    nextFetchInFlight = false;
+    nextRequestedAt = null;
     overlayAction = null;
     overlayVisible = true;
     applyOverlayState();
@@ -3764,25 +3871,50 @@
       seekToSeconds(end);
       return;
     }
-    if (requested === "next" && prefetchedNextEpisode) {
-      const next = prefetchedNextEpisode;
-      const fresh = isPrefetchFresh(prefetchedNextEpisodeAt, Date.now(), PREFETCH_FRESH_MS);
-      prefetchedNextEpisode = null;
-      prefetchedNextEpisodeAt = 0;
-      const context = next.playbackContext;
-      if (context.episode) {
-        sidebar.postMessage(MESSAGE_NAMES.ShowNextEpisode, {
-          media: context.media,
-          episode: context.episode,
-          episodes: context.episodes,
-          resolution: context.resolution
-        });
-      }
-      if (!fresh) {
-        core.osd("Stream link expired - pick a stream for the next episode.");
+    if (requested === "next" && nextEpisode) {
+      if (!nextFetchInFlight && hasFreshNextEpisode()) {
+        playNextEpisode();
         return;
       }
-      playItem(next);
+      nextRequestedAt = Date.now();
+      core.osd("Getting the next episode...");
+      if (!nextFetchInFlight)
+        prefetchNextEpisode(playbackRevision);
+      if (mpv.getFlag("pause"))
+        mpv.set("pause", false);
+      updateIntroOverlay();
+    }
+  }
+  function hasFreshNextEpisode() {
+    return prefetchedNextEpisode !== null && isPrefetchFresh(prefetchedNextEpisodeAt, Date.now(), PREFETCH_FRESH_MS);
+  }
+  function playNextEpisode() {
+    const next = prefetchedNextEpisode;
+    if (!next)
+      return;
+    if (next.playbackContext.episode)
+      postEpisodeList(next.playbackContext, next.playbackContext.episode);
+    playItem(next);
+  }
+  function updateNextEpisode() {
+    const context = activePlaybackContext;
+    if (!windowReady || isReplacingPlayback || !context || !nextEpisode)
+      return;
+    const now = Date.now();
+    if (nextRequestedAt !== null) {
+      if (nextFetchInFlight && now - nextRequestedAt < NEXT_REQUEST_WAIT_MS)
+        return;
+      nextRequestedAt = null;
+      if (hasFreshNextEpisode()) {
+        playNextEpisode();
+      } else {
+        core.osd("Pick a stream for the next episode.");
+        openEpisodeList(context, nextEpisode);
+      }
+      return;
+    }
+    if (!nextFetchInFlight && now - nextFetchStartedAt >= PREFETCH_FRESH_MS && isNearEnd(mpv.getNumber("time-pos"), creditsInterval, mpv.getNumber("duration"), PREFETCH_LEAD_SEC)) {
+      prefetchNextEpisode(playbackRevision);
     }
   }
   function ensureOverlayInitialized() {
@@ -3819,7 +3951,7 @@
   function updateIntroOverlay() {
     if (!windowReady)
       return;
-    const action = getOverlayAction(mpv.getNumber("time-pos"), { intro: introInterval, recap: recapInterval, credits: creditsInterval }, prefetchedNextEpisode !== null, mpv.getNumber("duration"));
+    const action = getOverlayAction(mpv.getNumber("time-pos"), { intro: introInterval, recap: recapInterval, credits: creditsInterval }, nextEpisode !== null && nextRequestedAt === null, mpv.getNumber("duration"));
     if (action === overlayAction)
       return;
     overlayAction = action;
@@ -3837,22 +3969,23 @@
   }
   function handleTimePositionChanged() {
     updateSubtitles();
+    updateNextEpisode();
     updateIntroOverlay();
     updatePlaybackMonitoring();
   }
   async function resolvePlaybackIntervals(revision) {
     const duration = mpv.getNumber("duration");
     const chapters = core.getChapters();
-    const found = {
+    const inFile = sanitizeSegments({
       intro: findChapterIntro(chapters),
-      recap: null,
+      recap: findChapterRecap(chapters),
       credits: findChapterCredits(chapters, duration)
-    };
+    }, duration);
     if (!isCurrentRequest(revision, playbackRevision))
       return;
-    applySegments(found, duration);
+    applySegments(inFile);
     updateIntroOverlay();
-    if (found.intro && found.credits)
+    if (inFile.intro && inFile.recap && inFile.credits)
       return;
     const context = activePlaybackContext;
     const episode = context?.episode;
@@ -3860,17 +3993,18 @@
       return;
     if (!parseSkipSegments(preferences.get("skipSegments")))
       return;
-    const merge = (part) => {
+    const none = { intro: null, recap: null, credits: null };
+    const sources = [inFile, none, none, none];
+    const store = (rank) => (part) => {
       if (!part || !isCurrentRequest(revision, playbackRevision))
         return;
-      found.intro = found.intro || part.intro;
-      found.recap = found.recap || (part.recap ?? null);
-      found.credits = found.credits || part.credits;
-      applySegments(found, duration);
+      sources[rank] = sanitizeSegments(part, duration);
+      applySegments(mergeSegments(sources));
     };
     await Promise.all([
-      loadAniSkipSegments(revision, context, episode, duration).then(merge),
-      loadIntroDbSegments(revision, context.media.imdbId, episode).then(merge)
+      inFile.intro && inFile.credits ? null : loadAniSkipSegments(revision, context, episode, duration).then(store(1)),
+      loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(2)),
+      loadTheIntroDbSegments(revision, context, episode, duration).then(store(3))
     ]);
   }
   function seekToSeconds(seconds) {
@@ -3882,11 +4016,10 @@
       logDebug("Popcorn: Seek failed:", formatError(error));
     }
   }
-  function applySegments(found, duration) {
-    const segments = sanitizeSegments(found, duration);
-    introInterval = segments.intro;
-    recapInterval = segments.recap;
-    creditsInterval = segments.credits;
+  function applySegments(found) {
+    introInterval = found.intro;
+    recapInterval = found.recap;
+    creditsInterval = found.credits;
   }
   async function loadAniSkipSegments(revision, context, episode, duration) {
     try {
@@ -3900,6 +4033,7 @@
       const runtime = Number.isFinite(duration) && duration > 0 ? duration : 0;
       return {
         intro: parseAniSkipInterval(data, "op", runtime),
+        recap: null,
         credits: parseAniSkipInterval(data, "ed", runtime)
       };
     } catch (error) {
@@ -3924,6 +4058,33 @@
       return null;
     }
   }
+  async function loadTheIntroDbSegments(revision, context, episode, duration) {
+    const runtime = Number.isFinite(duration) && duration > 0 ? duration : 0;
+    const cut = runtime > 0 ? `&duration_ms=${Math.round(runtime * 1000)}` : "";
+    try {
+      for (const query of buildTheIntroDbQueries(context.media, episode, context.episodes)) {
+        const response = await http.get(`https://api.theintrodb.org/v4/media?${query}${cut}&details=true`, { params: {}, headers: { Accept: "application/json" }, data: {} }).catch((error) => {
+          if (typeof error?.statusCode === "number") {
+            return error;
+          }
+          throw error;
+        });
+        if (!isCurrentRequest(revision, playbackRevision))
+          return null;
+        const data = safeJson(response.data ?? response.text);
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          return parseTheIntroDbSegments(data, runtime);
+        }
+        const unplaced = response.statusCode >= 500 || response.statusCode === 404 && data?.code === "no_submissions";
+        if (!unplaced)
+          return null;
+      }
+      return null;
+    } catch (error) {
+      logDebug("Popcorn: Segment lookup failed:", formatError(error));
+      return null;
+    }
+  }
   function playingReleaseName() {
     try {
       return mpv.getString("filename") || "";
@@ -3943,41 +4104,52 @@
   }
   async function prefetchNextEpisode(revision) {
     const context = activePlaybackContext;
-    const current = context?.episode;
-    if (!context || !current)
+    const next = nextEpisode;
+    if (!context || !next)
       return;
-    const next = findNextEpisode(context.episodes, current);
-    if (!next)
-      return;
-    try {
-      const result = await loadEnabledAddonStreams(parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")), loadAddonManifest, async (addon) => parsePlayableStreams(await json.getJson(buildStremioStreamUrl(addon.manifestUrl, context.media.type, next.id))));
+    nextFetchInFlight = true;
+    nextFetchStartedAt = Date.now();
+    const store = (streams) => {
       if (!isCurrentRequest(revision, playbackRevision))
         return;
-      const stream = pickNextEpisodeStream(result.streams, {
-        previousResolution: context.resolution || "",
-        previousRelease: playingReleaseName(),
-        showTitle: context.media.name,
-        preferredAudio: playingTrackLanguage("audio") || parseLanguagePreference(preferences.get("preferredAudio")),
-        preferredSubtitle: playingTrackLanguage("sub") || parseLanguagePreference(preferences.get("preferredSubtitle"))
-      });
+      const stream = pickNextStream(context, streams);
       if (!stream)
         return;
-      prefetchedNextEpisode = {
-        url: stream.url,
-        releaseName: stream.rawTitle,
-        ...stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {},
-        title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` + `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
-        playbackContext: {
-          media: context.media,
-          episode: next,
-          episodes: context.episodes,
-          resolution: stream.resolution
-        }
-      };
+      prefetchedNextEpisode = buildNextEpisodeItem(context, next, stream);
       prefetchedNextEpisodeAt = Date.now();
+    };
+    try {
+      const result = await loadEnabledAddonStreams(parseAddons(preferences.get("addons"), preferences.get("addonManifestUrl")), loadAddonManifest, async (addon) => parsePlayableStreams(await json.getJson(buildStremioStreamUrl(addon.manifestUrl, context.media.type, next.id))), { onProgress: (partial) => store(partial.streams) });
+      store(result.streams);
     } catch (error) {
       logDebug("Popcorn: Next episode prefetch failed:", formatError(error));
+    } finally {
+      if (isCurrentRequest(revision, playbackRevision))
+        nextFetchInFlight = false;
     }
+  }
+  function pickNextStream(context, streams) {
+    return pickNextEpisodeStream(streams, {
+      previousResolution: context.resolution || "",
+      previousRelease: playingReleaseName(),
+      showTitle: context.media.name,
+      preferredAudio: playingTrackLanguage("audio") || parseLanguagePreference(preferences.get("preferredAudio")),
+      preferredSubtitle: playingTrackLanguage("sub") || parseLanguagePreference(preferences.get("preferredSubtitle"))
+    });
+  }
+  function buildNextEpisodeItem(context, next, stream) {
+    return {
+      url: stream.url,
+      releaseName: stream.rawTitle,
+      ...stream.subtitleTracks ? { subtitleTracks: stream.subtitleTracks } : {},
+      title: `${context.media.name} · S${String(next.season).padStart(2, "0")}` + `E${String(next.episode).padStart(2, "0")} · ${next.name}`,
+      playbackContext: {
+        media: context.media,
+        episode: next,
+        episodes: context.episodes,
+        resolution: stream.resolution
+      }
+    };
   }
   async function loadAddonManifest(addon) {
     const cached = addonManifests.get(addon.manifestUrl);
@@ -4159,8 +4331,9 @@
     const revision = playbackRevision;
     if (!activePlaybackContext)
       return;
+    const { episode, episodes } = activePlaybackContext;
+    nextEpisode = episode ? findNextEpisode(episodes, episode) : null;
     resolvePlaybackIntervals(revision);
-    prefetchNextEpisode(revision);
     const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
     if (language) {
       try {
@@ -4174,6 +4347,7 @@
     if (isReplacingPlayback)
       return;
     updateSubtitles();
+    updateNextEpisode();
     updateIntroOverlay();
     if (mpv.getFlag("pause"))
       checkpointPlayback();
