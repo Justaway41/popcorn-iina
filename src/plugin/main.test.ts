@@ -30,6 +30,8 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     const notices: string[] = [];
     const loads: string[][] = [];
     const wakes = { count: 0 };
+    /** Where links lead. They are found at once and without redirects unless a test sets `held`. */
+    const lookups = { held: false, urls: [] as string[], answers: [] as Array<(stdout: string, status?: number) => void> };
     const screen = { text: "", status: 0, reads: 0 };
     const commands: string[][] = [];
     const toggle = { sidebar: noop as () => void };
@@ -49,9 +51,23 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     let context = "network";
     const record = (method: string) => calls.push({ method, context });
     const onPlayer = (callback: () => void) => {
+        const outer = context;
         context = "player";
-        try { callback(); } finally { context = "network"; }
+        try { callback(); } finally { context = outer; }
     };
+    const lookUp = (url: string) => ({
+        then(found: (result: unknown) => void) {
+            lookups.urls.push(url);
+            if (lookups.held) {
+                lookups.answers.push((stdout, status = 0) => found({ status, stdout }));
+                return;
+            }
+            const before = wakes.count;
+            found({ status: 0, stdout: `206 0 ${url}` });
+            wakes.count = before;
+            onPlayer(() => events.get("mpv.client-message")!());
+        }
+    });
     const request = (url: string) => new Promise((resolve, reject) => {
         requests.push({ url, answer: (data, statusCode = 200, rejects = false) =>
             (rejects ? reject : resolve)({ statusCode, data, text: data }) });
@@ -133,6 +149,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
                 resolvePath: (path: string) => path.replace("@tmp/", "/tmp/"),
                 exec: (file: string, args: string[]) => (commands.push([file, ...args]), file === "/usr/bin/pbpaste")
                     ? new Promise((resolve) => { expect(args).toEqual([]); clipboardReads.push(resolve); })
+                    : file === "/usr/bin/curl" ? lookUp(args.at(-1)!)
                     : file === "/usr/bin/osascript"
                         ? Promise.resolve({ status: screen.status, stdout: (screen.reads++, screen.text) })
                         : Promise.resolve({ status: 0 }),
@@ -141,7 +158,7 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
         }
     });
     return {
-        notices, loads, wakes, screen, commands, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
+        notices, loads, wakes, lookups, screen, commands, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
         advance: (ms: number) => { now += ms; },
         openSidebar: () => onPlayer(() => toggle.sidebar()),
         pointer: (kind: string, x: number, y: number) => {
@@ -582,7 +599,7 @@ test("a dead link is replaced with a new one for the same file, where playback s
     p.emit("mpv.client-message");
     expect(p.loads.length).toBe(loads + 1);
     expect(p.loads.at(-1)?.[0]).toBe("https://media.example/GROUP.mkv");
-    expect(p.loads.at(-1)?.[3]).toStartWith("start=1100,aid=2,sid=3,force-media-title=");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1100,aid=2,sid=3,");
     expect(p.properties.get("pause")).toBe(false);
 });
 
@@ -640,6 +657,126 @@ test("arrow keys on a dead link move where the new one starts, and do not cancel
     expect(p.loads.at(-1)?.[3]).toStartWith("start=1500,");
     expect(p.properties.get("pause")).toBe(false);
     expect(progress(p).watched).toBe(false);
+});
+
+/** A link whose first jump, to the index or to where the viewer left off, never got an answer. */
+function opensDead(p: ReturnType<typeof player>, resumePercent?: number) {
+    p.play({ ...payload, releaseName: "Example.S01E01.1080p.GROUP.mkv", ...(resumePercent ? { resumePercent } : {}) });
+    p.properties.set("time-pos", 3600);
+    p.properties.set("percent-pos", 100);
+    p.properties.set("demuxer-cache-time", 0);
+    p.properties.set("eof-reached", true);
+    p.properties.set("pause", true);
+    p.emit("mpv.file-loaded");
+    p.emit("mpv.pause.changed");
+}
+
+test("a stream that opens but never delivers anything gets a new link, and is not watched", async () => {
+    for (const [resume, start] of [[undefined, "start=0,"], [50, "start=1800,"]] as const) {
+        const p = longEpisode();
+        opensDead(p, resume);
+        await p.answer("manifest.json", manifest);
+        await p.answer("/stream/", { streams: [release("GROUP")] });
+        p.emit("mpv.client-message");
+        expect(p.loads.at(-1)?.[0]).toBe("https://media.example/GROUP.mkv");
+        expect(p.loads.at(-1)?.[3]).toStartWith(start);
+        expect(progress(p)?.watched ?? false).toBe(false);
+        // The new link is just as dead: hand over instead of trying forever.
+        const loads = p.loads.length;
+        p.emit("mpv.file-loaded");
+        p.emit("mpv.pause.changed");
+        expect(p.notices.at(-1)).toContain("Pick another");
+        expect(p.loads.length).toBe(loads);
+    }
+});
+
+test("mpv is told to try a hung or dropped connection again instead of calling it the end", () => {
+    const p = watching();
+    expect(p.loads.at(-1)?.[3]).toContain("network-timeout=30,stream-lavf-o=reconnect_on_network_error=1");
+});
+
+/** A player whose links are looked up only when the test answers. */
+function waiting() {
+    const p = longEpisode();
+    p.lookups.held = true;
+    p.lookups.urls.length = 0;
+    return p;
+}
+const direct = "https://cdn.example/Example.S01E01.mkv?key=a,b";
+
+test("the player gets the address behind the redirects, once it is known", () => {
+    const p = waiting();
+    const loads = p.loads.length;
+    p.properties.set("percent-pos", 40);
+    p.play({ ...payload, url: "https://addon.example/play" });
+    // A second press does not start it over.
+    p.play({ ...payload, url: "https://addon.example/play" });
+    expect(p.lookups.urls).toEqual(["https://addon.example/play"]);
+    // What is on screen goes on and keeps its own progress meanwhile.
+    p.emit("mpv.time-pos.changed");
+    expect(p.loads.length).toBe(loads);
+    p.lookups.answers[0](`206 3 ${direct}\n`);
+    // That reply does not arrive on IINA's main queue: it may only ask mpv for an event.
+    expect(p.loads.length).toBe(loads);
+    p.emit("mpv.client-message");
+    expect(p.loads.at(-1)?.[0]).toBe(direct);
+    p.emit("mpv.file-loaded");
+    // The sidebar knows the row by the link it was given.
+    expect((p.sidebarPosts.at(-1)?.data as { url: string }).url).toBe("https://addon.example/play");
+});
+
+test("the original link is played when following it leads nowhere usable", () => {
+    for (const [stdout, status] of [
+        ["", 28], ["403 2 https://cdn.example/x", 0], ["200 2 https://cdn.example/login", 0],
+        ["206 1 file:///etc/hosts", 0], ["206 0 https://addon.example/play", 0]
+    ] as const) {
+        const p = waiting();
+        p.play({ ...payload, url: "https://addon.example/play" });
+        p.lookups.answers[0](stdout, status);
+        p.emit("mpv.client-message");
+        expect(p.loads.at(-1)?.[0]).toBe("https://addon.example/play");
+    }
+});
+
+test("another stream picked during the lookup plays at once, and the late answer is ignored", () => {
+    const p = waiting();
+    p.play({ ...payload, url: "https://addon.example/first" });
+    p.play({ ...payload, url: "https://addon.example/second" });
+    expect(p.loads.at(-1)?.[0]).toBe("https://addon.example/second");
+    const loads = p.loads.length;
+    p.lookups.answers[0](`206 3 ${direct}`);
+    p.emit("mpv.client-message");
+    expect(p.loads.length).toBe(loads);
+});
+
+test("closing the window during the lookup starts nothing", () => {
+    const p = waiting();
+    p.play({ ...payload, url: "https://addon.example/play" });
+    const loads = p.loads.length;
+    p.emit("iina.window-will-close");
+    p.lookups.answers[0](`206 3 ${direct}`);
+    p.emit("mpv.client-message");
+    expect(p.loads.length).toBe(loads);
+});
+
+test("jumps made while a new link is looked up decide where it starts, and going back cancels it", async () => {
+    for (const back of [false, true]) {
+        const p = watching();
+        p.lookups.held = true;
+        jumpFails(p);
+        await p.answer("manifest.json", manifest);
+        await p.answer("/stream/", { streams: [release("GROUP")] });
+        p.emit("mpv.client-message");
+        const loads = p.loads.length;
+        p.properties.set("eof-reached", false);
+        if (back) p.properties.set("demuxer-cache-time", 1100);
+        moveTo(p, back ? 1050 : 1500);
+        if (!back) jumpFails(p);
+        p.lookups.answers[0](`206 3 ${direct}`);
+        p.emit("mpv.client-message");
+        expect(p.loads.length).toBe(back ? loads : loads + 1);
+        if (!back) expect(p.loads.at(-1)?.[3]).toStartWith("start=1500,");
+    }
 });
 
 test("a viewer who had paused stays paused on the new link", async () => {

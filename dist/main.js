@@ -1258,9 +1258,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.10.0",
+    version: "2.10.1",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 33,
+    ghVersion: 34,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
@@ -1476,6 +1476,42 @@
         }));
       }
     };
+  }
+  var CURL_ARGS = [
+    "-sLg",
+    "-A",
+    "libmpv",
+    "-r",
+    "0-0",
+    "-o",
+    "/dev/null",
+    "--proto",
+    "=http,https",
+    "--proto-redir",
+    "=http,https",
+    "--connect-timeout",
+    "4",
+    "--max-time",
+    "10",
+    "--retry",
+    "3",
+    "--retry-delay",
+    "1",
+    "--retry-max-time",
+    "12",
+    "--retry-connrefused",
+    "-w",
+    "%{http_code} %{num_redirects} %{url_effective}"
+  ];
+  function followRedirects(utils, url, found) {
+    try {
+      utils.exec("/usr/bin/curl", [...CURL_ARGS, url]).then(({ status, stdout }) => {
+        const address = status === 0 ? /^206 [1-9]\d* (https?:\/\/\S+)\s*$/i.exec(String(stdout ?? ""))?.[1] : null;
+        found(address ?? url);
+      }, () => found(url));
+    } catch {
+      found(url);
+    }
   }
 
   // src/plugin/intro.ts
@@ -3722,6 +3758,10 @@
   var pauseWhenReopened = false;
   var REOPEN_PROGRESS_SEC = 10;
   var REOPEN_EVENT = "popcorn-stream-ready";
+  var START_EVENT = "popcorn-address-ready";
+  var RETRY_OPTIONS = ["network-timeout=30", "stream-lavf-o=reconnect_on_network_error=1"];
+  var pendingStart = null;
+  var isFollowingRedirects = false;
   var MIN_CREDITS_SEARCH_DURATION_SEC = 600;
   var addonManifests = new Map;
   function setPlayerUIHidden(hidden) {
@@ -3884,6 +3924,34 @@
       utils.ask("Popcorn can only play direct http:// or https:// streams.");
       return;
     }
+    if (pendingStart?.payload.url === url)
+      return;
+    const start = { payload, reopen, address: null };
+    pendingStart = start;
+    core.osd("Loading stream...");
+    if (isFollowingRedirects) {
+      start.address = url;
+      openPendingStart();
+      return;
+    }
+    isFollowingRedirects = true;
+    followRedirects(utils, url, (address) => {
+      isFollowingRedirects = false;
+      start.address = address;
+      if (start === pendingStart)
+        mpv.command("script-message", [START_EVENT]);
+    });
+  }
+  function openPendingStart() {
+    if (!pendingStart?.address)
+      return;
+    const { payload, reopen, address } = pendingStart;
+    pendingStart = null;
+    if (reopen && reopen.dead !== deadStream)
+      return;
+    if (reopen)
+      reopen.dead.settled = true;
+    const url = String(payload.url);
     const title = sanitizeMediaTitle(payload.title || "Popcorn");
     checkpointPlayback();
     const previousContext = activePlaybackContext;
@@ -3901,14 +3969,17 @@
     isReplacingPlayback = true;
     reachedNaturalEof = false;
     clearIntro();
-    core.osd("Loading stream...");
     try {
-      const options = [...reopen?.options ?? [], `force-media-title=${title}`];
-      mpv.command("loadfile", [url, "replace", "-1", options.join(",")]);
-      pauseWhenReopened = reopen?.paused === true;
-      if (reopen && !reopen.paused)
+      const options = [
+        ...reopen ? [`start=${reopen.dead.position}`, ...reopen.tracks] : [],
+        ...RETRY_OPTIONS,
+        `force-media-title=${title}`
+      ];
+      mpv.command("loadfile", [address, "replace", "-1", options.join(",")]);
+      pauseWhenReopened = reopen?.dead.paused === true;
+      if (reopen && !reopen.dead.paused)
         mpv.set("pause", false);
-      reopenedAt = reopen && deadStream ? deadStream.position : null;
+      reopenedAt = reopen?.dead.position ?? null;
       deadStream = null;
       lastPosition = null;
     } catch (error) {
@@ -4101,7 +4172,9 @@
     const read = mpv.getNumber("demuxer-cache-time");
     if ((!ended || lastPosition === null) && isShortOfEnd(position, duration))
       lastPosition = position;
-    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition, duration);
+    if (ended && lastPosition === null && !read)
+      lastPosition = 0;
+    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition || 1, duration);
     if (deadStream && !deadStream.settled && (ended || !(read >= position))) {
       deadStream.position = lastPosition ?? deadStream.position;
       return true;
@@ -4147,7 +4220,7 @@
   function reopenDeadStream() {
     const dead = deadStream;
     const context = activePlaybackContext;
-    if (!dead || dead.settled || !context || isReplacingPlayback)
+    if (!dead || dead.settled || !context || isReplacingPlayback || pendingStart)
       return;
     const same = dead.streams.filter((stream2) => stream2.rawTitle === activeStreamRelease);
     const exact = same.find((stream2) => stream2.cached === true) ?? same[0];
@@ -4158,7 +4231,6 @@
       offerOtherStreams(dead, context);
       return;
     }
-    dead.settled = true;
     startStream({
       url: stream.url,
       releaseName: stream.rawTitle,
@@ -4166,8 +4238,8 @@
       title: mpv.getString("media-title") || context.media.name,
       playbackContext: { ...context, resolution: stream.resolution }
     }, {
-      options: [`start=${dead.position}`, ...exact ? selectedTracks() : []],
-      paused: dead.paused
+      dead,
+      tracks: exact ? selectedTracks() : []
     });
   }
   function selectedTracks() {
@@ -4607,7 +4679,7 @@
     isReplacingPlayback = false;
     reachedNaturalEof = false;
     deadStream = null;
-    lastPosition = null;
+    lastPosition = reopenedAt;
     if (path.includes(SPLASH_URL_MARKER)) {
       clearIntro();
       stopPlaybackMonitoring();
@@ -4628,6 +4700,7 @@
     startPlaybackMonitoring();
     if (pendingResumePercent !== null) {
       mpv.command("seek", [String(pendingResumePercent), "absolute-percent+exact"]);
+      lastPosition = pendingResumePercent / 100 * mpv.getNumber("duration");
       pendingResumePercent = null;
     }
     activeCour = resolveActiveCour(playbackRevision);
@@ -4667,7 +4740,10 @@
       reachedNaturalEof = true;
   });
   event.on("mpv.time-pos.changed", handleTimePositionChanged);
-  event.on("mpv.client-message", reopenDeadStream);
+  event.on("mpv.client-message", () => {
+    openPendingStart();
+    reopenDeadStream();
+  });
   event.on("mpv.playback-restart", () => {
     if (!pauseWhenReopened || isReplacingPlayback)
       return;
@@ -4680,6 +4756,7 @@
     clearIntro();
     checkpointPlayback();
     deadStream = null;
+    pendingStart = null;
     windowReady = false;
     sidebarVisible = false;
     searchFocused = false;

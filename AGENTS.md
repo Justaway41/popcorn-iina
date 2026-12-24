@@ -31,7 +31,7 @@ Before finishing a change:
 
 ## Project Scope
 
-Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.10.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
+Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.10.1`) for discovering media and playing direct streams supplied by configured Stremio addons.
 
 Supported behavior:
 
@@ -75,6 +75,7 @@ Open the owner file and its test first. Follow imports only when the actual flow
 | Automatic subtitle search, release matching and temporary tracks | `src/plugin/subtitles.ts` | `src/plugin/subtitles.test.ts`, player wiring in `src/plugin/main.test.ts` |
 | Aligning SRT cues to embedded track timings | `src/plugin/subtitle-sync.ts` | `src/plugin/subtitle-sync.test.ts`, `src/plugin/main.test.ts` |
 | Display sleep prevention | `src/plugin/sleep.ts` | `src/plugin/constants.ts` |
+| JSON requests, following stream redirects | `src/plugin/http.ts` | `src/plugin/main.test.ts` |
 | IINA-side Trakt transport and serialization | `src/plugin/trakt.ts` | `src/plugin/trakt.test.ts` |
 | IINA preference migration | `src/plugin/preferences.ts` | `src/plugin/preferences.test.ts` |
 | Shared Stremio URLs, metadata, episodes, streams, sorting | `src/shared/stremio.ts` | `src/shared/stremio.test.ts` |
@@ -262,6 +263,24 @@ same release name, else the closest one. The reply only sends mpv a `script-mess
 `client-message` event is on IINA's main queue, where `reopenDeadStream` loads it with `start=` and the
 same tracks. IINA unpauses every file it loads, so a paused viewer is paused again on
 `playback-restart`. Stopping at the same spot twice, or finding nothing, opens the episode's list.
+**Hung and dropped connections are retried first** (`RETRY_OPTIONS`, set on every `loadfile`). FFmpeg does
+not retry a failed connect by default and mpv waits 60s for one, so on a line losing packets a single
+hung jump froze playback for a minute and then read as the end of the file. On 2026-12-24 two real ones
+took 62s. With the options and a 15s limit, IINA 1.5.2 carried on 16s after a hung jump or a cut connection,
+on the same link; 2.10.0 stayed frozen. The limit is now 30s, because it also cuts off a server that is
+only slow: at 15s one needing 20s never opened. IINA's mpv.log leaves out FFmpeg's own retry and HTTP error
+lines, so their absence there proves nothing. An HTTP error such as 403 is not retried, so an expired link is still replaced at once.
+**Redirects are followed once, before playback** (`followRedirects` in `src/plugin/http.ts`). FFmpeg follows
+them again on every connection: 12 requests to open and 4 per jump on a real link with three. `startStream`
+only stores a `StreamStart` and asks `curl` for one byte; the reply sends a `script-message`, and
+`openPendingStart` loads the address on the main queue. Until then the old video keeps its own context and
+progress. Anything but a 206 from a redirected http(s) address plays the original link, as does a stream
+picked while a lookup runs, since IINA runs commands one at a time. `activeStreamUrl` stays the addon's link,
+which is what the sidebar matches. When a file cannot open, IINA shows a blocking dialog and closes the
+window, so no fallback after that point can work. Checked in IINA 1.5.2 against a local redirecting server.
+**A link that opens but delivers nothing**: a file with tags after its index needs a jump to open, and when
+that fails mpv is at the end with no position ever reported, which counted as watched. `updateDeadStream`
+takes that as a dead link at the start, or at the resume point.
 **A jump the server refuses** (Skip Intro, arrow keys) reads nothing, so `demuxer-cache-time` is
 unavailable and IINA returns 0. That used to pass for a normal ending: the player sat paused on the last
 second, the episode counted as watched, and no later jump helped, because mpv never contacts the server
@@ -682,7 +701,12 @@ git var GIT_COMMITTER_IDENT
 
 ## Current Working State
 
-The `2.10.0` release raises `ghVersion` to 33: databases vote on skip times, credits are found by reading
+The `2.10.1` release raises `ghVersion` to 34: hung and dropped connections are retried, redirects are
+followed once before playback, and a link that opens but delivers nothing is replaced. It passed 9 of 9
+checks on a real stream in IINA 1.5.2. When testing, turn off App Nap (`NSAppSleepDisabled`): with IINA in
+the background macOS starves it while it buffers, and jumps that take 4s hang for a minute.
+
+The `2.10.0` release raised `ghVersion` to 33: databases vote on skip times, credits are found by reading
 the picture, and a jump the server refuses gets a new link instead of ending the episode.
 
 The `2.9.1` release raised `ghVersion` to 32 and makes a finished Simkl sync show on the home screen.

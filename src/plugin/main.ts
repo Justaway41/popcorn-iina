@@ -65,7 +65,7 @@ import {
 } from "./playback";
 import { keepAwakeTick, startKeepAwake, stopKeepAwake } from "./sleep";
 import { createAnimeChainClient } from "./anime";
-import { createJsonClient, safeJson } from "./http";
+import { createJsonClient, followRedirects, safeJson } from "./http";
 import { createIinaSimklClient } from "./simkl";
 import { parseSimklState, type AnimeCourEpisode, type SimklResumePoint, type SimklUploadEpisode } from "../shared/simkl";
 import { createIinaTraktClient } from "./trakt";
@@ -173,6 +173,23 @@ let reopenedAt: number | null = null;
 let pauseWhenReopened = false;
 const REOPEN_PROGRESS_SEC = 10;
 const REOPEN_EVENT = "popcorn-stream-ready";
+const START_EVENT = "popcorn-address-ready";
+/**
+ * By default one hung or dropped connection ends the file: FFmpeg never retries a failed connect, and
+ * mpv waits 60s for it. A link that is refused with an HTTP error still fails at once. The limit also
+ * applies to a server that is only slow to answer: at 15s, one needing 20s never opened at all.
+ */
+const RETRY_OPTIONS = ["network-timeout=30", "stream-lavf-o=reconnect_on_network_error=1"];
+interface StreamStart {
+    payload: PlayItemPayload;
+    /** Set to carry on with the same playback from a new link instead of starting another one. */
+    reopen: { dead: DeadStream; tracks: string[] } | null;
+    /** Where the link leads; null until that is known. */
+    address: string | null;
+}
+/** The stream to play next, while the address behind its redirects is looked up. */
+let pendingStart: StreamStart | null = null;
+let isFollowingRedirects = false;
 /** Clips and trailers have no credits worth reading the picture for. */
 const MIN_CREDITS_SEARCH_DURATION_SEC = 600;
 const addonManifests = new Map<string, Promise<AddonManifest>>();
@@ -354,13 +371,40 @@ function playItem(payload: PlayItemPayload): void {
     startStream(payload);
 }
 
-/** `reopen` carries on with the same playback from a new link instead of starting another one. */
-function startStream(payload: PlayItemPayload, reopen: { options: string[]; paused: boolean } | null = null): void {
+/** What is playing goes on, with its own progress, until the address behind the link is known. */
+function startStream(payload: PlayItemPayload, reopen: StreamStart["reopen"] = null): void {
     const url = String(payload?.url || "");
     if (!isHttpUrl(url)) {
         utils.ask("Popcorn can only play direct http:// or https:// streams.");
         return;
     }
+    if (pendingStart?.payload.url === url) return;
+    const start: StreamStart = { payload, reopen, address: null };
+    pendingStart = start;
+    core.osd("Loading stream...");
+    // IINA runs commands one at a time, so a second lookup would wait for the first.
+    if (isFollowingRedirects) {
+        start.address = url;
+        openPendingStart();
+        return;
+    }
+    isFollowingRedirects = true;
+    followRedirects(utils, url, (address) => {
+        isFollowingRedirects = false;
+        start.address = address;
+        // Not on IINA's main queue here; mpv sends this back as an event that is.
+        if (start === pendingStart) mpv.command("script-message", [START_EVENT]);
+    });
+}
+
+function openPendingStart(): void {
+    if (!pendingStart?.address) return;
+    const { payload, reopen, address } = pendingStart;
+    pendingStart = null;
+    // The viewer went back to a part that was already read, so the old link still serves.
+    if (reopen && reopen.dead !== deadStream) return;
+    if (reopen) reopen.dead.settled = true;
+    const url = String(payload.url);
     const title = sanitizeMediaTitle(payload.title || "Popcorn");
     checkpointPlayback();
     const previousContext = activePlaybackContext;
@@ -382,14 +426,16 @@ function startStream(payload: PlayItemPayload, reopen: { options: string[]; paus
     isReplacingPlayback = true;
     reachedNaturalEof = false;
     clearIntro();
-    core.osd("Loading stream...");
     try {
-        const options = [...(reopen?.options ?? []), `force-media-title=${title}`];
-        mpv.command("loadfile", [url, "replace", "-1", options.join(",")]);
-        pauseWhenReopened = reopen?.paused === true;
+        const options = [
+            ...(reopen ? [`start=${reopen.dead.position}`, ...reopen.tracks] : []),
+            ...RETRY_OPTIONS, `force-media-title=${title}`
+        ];
+        mpv.command("loadfile", [address, "replace", "-1", options.join(",")]);
+        pauseWhenReopened = reopen?.dead.paused === true;
         // mpv paused itself when the old link ran out.
-        if (reopen && !reopen.paused) mpv.set("pause", false);
-        reopenedAt = reopen && deadStream ? deadStream.position : null;
+        if (reopen && !reopen.dead.paused) mpv.set("pause", false);
+        reopenedAt = reopen?.dead.position ?? null;
         deadStream = null;
         lastPosition = null;
     } catch (error) {
@@ -640,7 +686,9 @@ function updateDeadStream(): boolean {
     const read = mpv.getNumber("demuxer-cache-time");
     // The last half minute is no evidence: mpv moves there by itself once a jump has failed.
     if ((!ended || lastPosition === null) && isShortOfEnd(position, duration)) lastPosition = position;
-    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition, duration);
+    // The link opened but nothing ever came.
+    if (ended && lastPosition === null && !read) lastPosition = 0;
+    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition || 1, duration);
     if (deadStream && !deadStream.settled && (ended || !(read >= position))) {
         // A jump lifts the flag until it has failed too. The new link starts where the viewer wants to be.
         deadStream.position = lastPosition ?? deadStream.position;
@@ -694,7 +742,7 @@ async function loadReplacement(dead: DeadStream, context: PlaybackContext): Prom
 function reopenDeadStream(): void {
     const dead = deadStream;
     const context = activePlaybackContext;
-    if (!dead || dead.settled || !context || isReplacingPlayback) return;
+    if (!dead || dead.settled || !context || isReplacingPlayback || pendingStart) return;
     const same = dead.streams.filter((stream) => stream.rawTitle === activeStreamRelease);
     const exact = same.find((stream) => stream.cached === true) ?? same[0];
     // Another version is second best, so every addon gets to answer first.
@@ -704,7 +752,6 @@ function reopenDeadStream(): void {
         offerOtherStreams(dead, context);
         return;
     }
-    dead.settled = true;
     startStream({
         url: stream.url,
         releaseName: stream.rawTitle,
@@ -712,9 +759,9 @@ function reopenDeadStream(): void {
         title: mpv.getString("media-title") || context.media.name,
         playbackContext: { ...context, resolution: stream.resolution }
     }, {
+        dead,
         // Track numbers only mean the same thing in the same file.
-        options: [`start=${dead.position}`, ...(exact ? selectedTracks() : [])],
-        paused: dead.paused
+        tracks: exact ? selectedTracks() : []
     });
 }
 
@@ -1349,7 +1396,7 @@ event.on("mpv.file-loaded", () => {
     isReplacingPlayback = false;
     reachedNaturalEof = false;
     deadStream = null;
-    lastPosition = null;
+    lastPosition = reopenedAt;
     if (path.includes(SPLASH_URL_MARKER)) {
         clearIntro();
         stopPlaybackMonitoring();
@@ -1370,6 +1417,8 @@ event.on("mpv.file-loaded", () => {
     startPlaybackMonitoring();
     if (pendingResumePercent !== null) {
         mpv.command("seek", [String(pendingResumePercent), "absolute-percent+exact"]);
+        // Should the jump fail, the new link starts there.
+        lastPosition = (pendingResumePercent / 100) * mpv.getNumber("duration");
         pendingResumePercent = null;
     }
     activeCour = resolveActiveCour(playbackRevision);
@@ -1414,7 +1463,10 @@ event.on("mpv.eof-reached.changed", () => {
     if (mpv.getFlag("eof-reached")) reachedNaturalEof = true;
 });
 event.on("mpv.time-pos.changed", handleTimePositionChanged);
-event.on("mpv.client-message", reopenDeadStream);
+event.on("mpv.client-message", () => {
+    openPendingStart();
+    reopenDeadStream();
+});
 event.on("mpv.playback-restart", () => {
     // IINA starts every file it loads, just after `file-loaded`.
     if (!pauseWhenReopened || isReplacingPlayback) return;
@@ -1427,6 +1479,7 @@ event.on("iina.window-will-close", () => {
     clearIntro();
     checkpointPlayback();
     deadStream = null;
+    pendingStart = null;
     windowReady = false;
     sidebarVisible = false;
     searchFocused = false;
