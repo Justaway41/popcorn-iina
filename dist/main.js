@@ -1258,9 +1258,9 @@
   var Info_default = {
     name: "Popcorn for IINA",
     identifier: "xyz.brbc.popcorn",
-    version: "2.9.1",
+    version: "2.10.0",
     ghRepo: "Justaway41/popcorn-iina",
-    ghVersion: 32,
+    ghVersion: 33,
     description: "Discover media and play direct Stremio addon streams in IINA",
     author: {
       name: "Justaway41"
@@ -1409,7 +1409,7 @@
   function spawnCaffeinate() {
     const { utils } = iina;
     try {
-      utils.exec(CAFFEINATE_PATH, ["-d", "-t", String(SLEEP_CAFFEINATE_TIMEOUT_SEC)]).then((result) => {
+      utils.exec("/bin/sh", ["-c", `${CAFFEINATE_PATH} -d -t ${SLEEP_CAFFEINATE_TIMEOUT_SEC} >/dev/null 2>&1 &`]).then((result) => {
         if (result.status !== 0) {
           logDebug("Popcorn: caffeinate exited non-zero:", result.status, result.stderr);
         }
@@ -1734,8 +1734,16 @@
       ...media.tvdbId && /^\d+$/.test(media.tvdbId) ? [`tvdb_id=${media.tvdbId}&${at}`] : []
     ];
   }
-  function mergeSegments(sources) {
-    const pick = (type) => sources.find((source) => source[type])?.[type] ?? null;
+  var SAME_SEGMENT_SEC = 10;
+  var SAME_CREDITS_SEC = 15;
+  function mergeSegments(chapters, databases) {
+    const precise = databases[databases.length - 1];
+    const pick = (type) => {
+      const found = databases.flatMap((source) => source[type] ?? []);
+      const same = (a, b) => type === "credits" ? Math.abs(a.start - b.start) <= SAME_CREDITS_SEC : Math.abs(a.start - b.start) <= SAME_SEGMENT_SEC && Math.abs(a.end - b.end) <= SAME_SEGMENT_SEC;
+      const agreeing = found.map((interval) => found.filter((other) => same(interval, other))).reduce((best, group) => group.length > best.length ? group : best, []);
+      return chapters[type] ?? agreeing.find((interval) => interval === precise?.[type]) ?? agreeing[0] ?? null;
+    };
     return { intro: pick("intro"), recap: pick("recap"), credits: pick("credits") };
   }
   function isInsideIntro(time, interval) {
@@ -3523,6 +3531,138 @@
     };
   }
 
+  // src/plugin/credits.ts
+  var CREDITS_SEARCH_SEC = 240;
+  var FRAME_INTERVAL_SEC = 4;
+  var CONFIRM_INTERVAL_SEC = 1.5;
+  var CONFIRM_WITHIN_SEC = 30;
+  var MAX_FAILURES = 3;
+  var MAX_OUTRO_SEC = 300;
+  var CREDIT = new RegExp([
+    "\\b(directed|written|created|produced|edited|developed|designed|story|teleplay|screenplay|music|score|casting|cinematography|costumes?) by\\b",
+    "\\b(co-?|co-?executive |executive |associate |consulting |supervising |line )producers?\\b",
+    "\\bbased (up)?on\\b",
+    "\\bdirector of photography\\b",
+    "\\b(production|costume) design(er)?\\b",
+    "\\bproduction manager\\b",
+    "\\bassistant director\\b",
+    "\\bvisual effects superv",
+    "\\b(music|casting) (supervisor|director)s?\\b",
+    "\\b(co-?|guest )starring\\b|\\bguest stars?\\b"
+  ].join("|"), "i");
+  function isCreditText(text) {
+    return CREDIT.test(text.replace(/\s+/g, " "));
+  }
+  function lastSpoken(srt, known) {
+    let last = 0;
+    for (const block of srt.replace(/\r\n?/g, `
+`).split(/\n[ \t]*\n/)) {
+      const cue = /(\d+):(\d\d):(\d\d)[,.]\d+\s*-->\s*(\d+):(\d\d):(\d\d)[^\n]*\n([\s\S]*)/.exec(block);
+      if (!cue)
+        continue;
+      const [from, to] = [1, 4].map((at) => Number(cue[at]) * 3600 + Number(cue[at + 1]) * 60 + Number(cue[at + 2]));
+      const spoken = cue[7].replace(/<[^>]*>|\[[^\]]*\]|\([^)]*\)|♪[^\n]*/g, "");
+      if (from < known - 1 && /\p{L}/u.test(spoken))
+        last = Math.max(last, to);
+    }
+    return last;
+  }
+  function extendCredits(known, start, duration) {
+    const end = known?.end ?? duration;
+    const earliest = duration - end > 10 ? end - MAX_OUTRO_SEC : 0;
+    return { start: Math.max(start, earliest), end };
+  }
+  var READ_TEXT = `function run(args) {
+    ObjC.import("Vision");
+    const files = $.NSFileManager.defaultManager, url = $.NSURL.fileURLWithPath(args[0]);
+    let size = -1;
+    for (let i = 0; i < 40; i++) {
+        const now = files.fileExistsAtPath(args[0]) ? Number(ObjC.unwrap(files.attributesOfItemAtPathError(args[0], null).fileSize)) : 0;
+        if (now > 0 && now === size) break;
+        size = now;
+        delay(0.05);
+    }
+    const request = $.VNRecognizeTextRequest.alloc.init;
+    request.usesLanguageCorrection = false;
+    $.VNImageRequestHandler.alloc.initWithURLOptions(url, $()).performRequestsError($([request]), null);
+    files.removeItemAtPathError(args[0], null);
+    const found = request.results, lines = [];
+    for (let i = 0; i < found.count; i++) lines.push(ObjC.unwrap(found.objectAtIndex(i).topCandidates(1).objectAtIndex(0).string));
+    return lines.join("\\n");
+}`;
+  function startCreditsSearch(loadSpeech, onError) {
+    const { mpv, utils } = iina;
+    let disposed = false;
+    let reading = false;
+    let failures = 0;
+    let lastFrameAt = Number.NEGATIVE_INFINITY;
+    let card = null;
+    let found = null;
+    let speech = null;
+    let speechRequested = false;
+    let quiet = null;
+    const store = (time, text) => {
+      if (!isCreditText(text))
+        return;
+      if (card && card.text !== text && Math.abs(time - card.time) <= CONFIRM_WITHIN_SEC) {
+        found = Math.min(time, card.time, found ?? time);
+      }
+      if (!card || card.text !== text)
+        card = { time, text };
+    };
+    return {
+      update(time, from, known) {
+        if (disposed || reading || failures >= MAX_FAILURES)
+          return;
+        if (time < from || time >= Math.min(known, found ?? known))
+          return;
+        if (!speechRequested) {
+          speechRequested = true;
+          loadSpeech().catch(() => "").then((srt) => {
+            speech = srt;
+          });
+        }
+        if (speech === null)
+          return;
+        if (quiet?.known !== known)
+          quiet = { known, from: lastSpoken(speech, known) };
+        if (time < quiet.from)
+          return;
+        const confirming = card !== null && Math.abs(time - card.time) <= CONFIRM_WITHIN_SEC;
+        if (Math.abs(time - lastFrameAt) < (confirming ? CONFIRM_INTERVAL_SEC : FRAME_INTERVAL_SEC))
+          return;
+        lastFrameAt = time;
+        reading = true;
+        const file = utils.resolvePath(`@tmp/popcorn-frame-${Math.random().toString(36).slice(2)}.jpg`);
+        try {
+          mpv.command("async", ["no-osd", "screenshot-to-file", file, "video"]);
+          utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", READ_TEXT, file]).then(({ status, stdout }) => {
+            if (status !== 0)
+              throw new Error(`Exit ${status}`);
+            failures = 0;
+            if (!disposed)
+              store(time, String(stdout ?? "").trim());
+          }).catch((error) => {
+            failures += 1;
+            onError(error);
+          }).then(() => {
+            reading = false;
+          });
+        } catch (error) {
+          failures += 1;
+          reading = false;
+          onError(error);
+        }
+      },
+      start(known) {
+        return found !== null && found < known ? found : null;
+      },
+      dispose() {
+        disposed = true;
+      }
+    };
+  }
+
   // src/plugin/main.ts
   var { core, event, global, http, input, mpv, overlay, sidebar, utils } = iina;
   var preferences = createPlistSafeStore(iina.preferences);
@@ -3558,6 +3698,7 @@
   var introInterval = null;
   var recapInterval = null;
   var creditsInterval = null;
+  var creditsSearch = null;
   var playbackRevision = 0;
   var subtitles = null;
   var activeCour = Promise.resolve(null);
@@ -3572,7 +3713,7 @@
   var nextFetchInFlight = false;
   var nextRequestedAt = null;
   var PREFETCH_FRESH_MS = 30 * 60000;
-  var PREFETCH_LEAD_SEC = 120;
+  var PREFETCH_LEAD_SEC = 300;
   var NEXT_REQUEST_WAIT_MS = 1e4;
   var deadStream = null;
   var lastPosition = null;
@@ -3581,6 +3722,7 @@
   var pauseWhenReopened = false;
   var REOPEN_PROGRESS_SEC = 10;
   var REOPEN_EVENT = "popcorn-stream-ready";
+  var MIN_CREDITS_SEARCH_DURATION_SEC = 600;
   var addonManifests = new Map;
   function setPlayerUIHidden(hidden) {
     const label = global.getLabel();
@@ -3838,6 +3980,8 @@
     introInterval = null;
     recapInterval = null;
     creditsInterval = null;
+    creditsSearch?.dispose();
+    creditsSearch = null;
     nextEpisode = null;
     prefetchedNextEpisode = null;
     prefetchedNextEpisodeAt = 0;
@@ -3954,16 +4098,24 @@
     const position = mpv.getNumber("time-pos");
     const duration = mpv.getNumber("duration");
     const ended = mpv.getFlag("eof-reached");
-    if (!ended || !deadStream && isShortOfEnd(position, duration))
+    const read = mpv.getNumber("demuxer-cache-time");
+    if ((!ended || lastPosition === null) && isShortOfEnd(position, duration))
       lastPosition = position;
+    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition, duration);
+    if (deadStream && !deadStream.settled && (ended || !(read >= position))) {
+      deadStream.position = lastPosition ?? deadStream.position;
+      return true;
+    }
     if (!ended) {
+      if (brokenOff && !isShortOfEnd(position, duration) && position > 0)
+        return true;
       lastPaused = mpv.getFlag("pause");
       deadStream = null;
       return false;
     }
     if (deadStream)
       return true;
-    if (lastPosition === null || !isShortOfEnd(mpv.getNumber("demuxer-cache-time"), duration))
+    if (lastPosition === null || !brokenOff)
       return false;
     deadStream = { position: lastPosition, paused: lastPaused, streams: [], loaded: false, settled: false };
     overlayAction = null;
@@ -4067,11 +4219,30 @@
   function updateIntroOverlay() {
     if (!windowReady)
       return;
-    const action = getOverlayAction(mpv.getNumber("time-pos"), { intro: introInterval, recap: recapInterval, credits: creditsInterval }, nextEpisode !== null && nextRequestedAt === null, mpv.getNumber("duration"));
+    const time = mpv.getNumber("time-pos");
+    const duration = mpv.getNumber("duration");
+    const action = getOverlayAction(time, { intro: introInterval, recap: recapInterval, credits: findCredits(time, duration) }, nextEpisode !== null && nextRequestedAt === null, duration);
     if (action === overlayAction)
       return;
     overlayAction = action;
     applyOverlayState();
+  }
+  function findCredits(time, duration) {
+    if (!creditsSearch || !(duration > MIN_CREDITS_SEARCH_DURATION_SEC))
+      return creditsInterval;
+    const known = creditsInterval?.start ?? duration;
+    creditsSearch.update(time, Math.min(known, duration - NEXT_EPISODE_TAIL_SEC) - CREDITS_SEARCH_SEC, known);
+    const start = creditsSearch.start(known);
+    return start === null ? creditsInterval : extendCredits(creditsInterval, start, duration);
+  }
+  async function loadSpeech(episode, release) {
+    if (!isCompatibleSubtitleId(episode.id))
+      return "";
+    const found = subtitleCandidates(await json.getJson(buildOpenSubtitlesUrl("series", episode.id)), "OpenSubtitles", subtitleLanguage("English"), release, mpv.getNumber("container-fps"), episode).sort((a, b) => b.score - a.score);
+    if (!found[0])
+      return "";
+    const reply = await http.get(found[0].url, { params: {}, headers: {}, data: {} });
+    return reply.statusCode === 200 ? String(reply.text ?? "") : "";
   }
   function updateSubtitles() {
     if (!subtitles || !windowReady || isReplacingPlayback)
@@ -4112,24 +4283,27 @@
     if (!parseSkipSegments(preferences.get("skipSegments")))
       return;
     const none = { intro: null, recap: null, credits: null };
-    const sources = [inFile, none, none, none];
+    const databases = [none, none, none];
     const store = (rank) => (part) => {
       if (!part || !isCurrentRequest(revision, playbackRevision))
         return;
-      sources[rank] = sanitizeSegments(part, duration);
-      applySegments(mergeSegments(sources));
+      databases[rank] = sanitizeSegments(part, duration);
+      applySegments(mergeSegments(inFile, databases));
     };
     await Promise.all([
-      inFile.intro && inFile.credits ? null : loadAniSkipSegments(revision, context, episode, duration).then(store(1)),
-      loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(2)),
-      loadTheIntroDbSegments(revision, context, episode, duration).then(store(3))
+      inFile.intro && inFile.credits ? null : loadAniSkipSegments(revision, context, episode, duration).then(store(0)),
+      loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(1)),
+      loadTheIntroDbSegments(revision, context, episode, duration).then(store(2))
     ]);
   }
   function seekToSeconds(seconds) {
     if (!Number.isFinite(seconds) || seconds < 0)
       return;
+    const target = seconds + 0.5;
     try {
-      mpv.set("time-pos", Math.max(0, seconds + 0.5));
+      mpv.set("time-pos", target);
+      if (isShortOfEnd(target, mpv.getNumber("duration")))
+        lastPosition = target;
     } catch (error) {
       logDebug("Popcorn: Seek failed:", formatError(error));
     }
@@ -4464,6 +4638,10 @@
     const { episode, episodes } = activePlaybackContext;
     nextEpisode = episode ? findNextEpisode(episodes, episode) : null;
     resolvePlaybackIntervals(revision);
+    if (episode && parseSkipSegments(preferences.get("skipSegments"))) {
+      const release = activeStreamRelease || playingReleaseName();
+      creditsSearch = startCreditsSearch(() => loadSpeech(episode, release), (error) => logDebug("Popcorn: Could not read the picture:", formatError(error)));
+    }
     const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
     if (language) {
       try {

@@ -43,7 +43,7 @@ test("a stream that stopped well before its end is told apart from a finished on
     // Measured in IINA 1.5.2 on a 1500s file.
     expect(isShortOfEnd(307.9, 1500)).toBe(true);
     expect(isShortOfEnd(1499.9, 1500)).toBe(false);
-    // Jumping past the end of a good file leaves nothing read, which says nothing either way.
+    // Nothing read, or no duration yet, says nothing by itself.
     expect(isShortOfEnd(0, 1500)).toBe(false);
     expect(isShortOfEnd(100, 0)).toBe(false);
 });

@@ -19,7 +19,9 @@ let active = false;
 function spawnCaffeinate(): void {
     const { utils } = iina;
     try {
-        utils.exec(CAFFEINATE_PATH, ["-d", "-t", String(SLEEP_CAFFEINATE_TIMEOUT_SEC)])
+        // Detached: IINA settles a plugin's commands one at a time, each after it has exited, so
+        // waiting for this one would hold up every other command for as long as it runs.
+        utils.exec("/bin/sh", ["-c", `${CAFFEINATE_PATH} -d -t ${SLEEP_CAFFEINATE_TIMEOUT_SEC} >/dev/null 2>&1 &`])
             .then((result) => {
                 if (result.status !== 0) {
                     logDebug("Popcorn: caffeinate exited non-zero:", result.status, result.stderr);

@@ -30,6 +30,8 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
     const notices: string[] = [];
     const loads: string[][] = [];
     const wakes = { count: 0 };
+    const screen = { text: "", status: 0, reads: 0 };
+    const commands: string[][] = [];
     const toggle = { sidebar: noop as () => void };
     const subtitleCommands: string[][] = [];
     const tracks = new Map<string, string>();
@@ -79,7 +81,9 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
             global: { getLabel: () => label, onMessage: (_name: string, callback: () => void) => { toggle.sidebar = callback; } },
             core: { getChapters: () => chapters, osd: (message: string) => { notices.push(message); record("osd"); }, setUIVisibility: (hidden: boolean) => uiVisibility.push(hidden), window },
             mpv: {
-                getNumber: (key: string) => Number(properties.get(key) ?? 0),
+                // A healthy stream is always read ahead of where it plays.
+                getNumber: (key: string) => Number(properties.get(key) ??
+                    (key === "demuxer-cache-time" ? properties.get("duration") : 0) ?? 0),
                 getString: (key: string) => String(properties.get(key) ?? ""),
                 getFlag: (key: string) => Boolean(properties.get(key)),
                 set: (key: string, value: unknown) => properties.set(key, value),
@@ -127,15 +131,17 @@ function player(chapters: Array<{ title: string; start: number }> = [], label = 
             },
             utils: {
                 resolvePath: (path: string) => path.replace("@tmp/", "/tmp/"),
-                exec: (file: string, args: string[]) => file === "/usr/bin/pbpaste"
+                exec: (file: string, args: string[]) => (commands.push([file, ...args]), file === "/usr/bin/pbpaste")
                     ? new Promise((resolve) => { expect(args).toEqual([]); clipboardReads.push(resolve); })
-                    : Promise.resolve({ status: 0 }),
+                    : file === "/usr/bin/osascript"
+                        ? Promise.resolve({ status: screen.status, stdout: (screen.reads++, screen.text) })
+                        : Promise.resolve({ status: 0 }),
                 ask: noop
             }
         }
     });
     return {
-        notices, loads, wakes, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
+        notices, loads, wakes, screen, commands, requests, files, tracks, subtitleCommands, view, window, calls, preferences, properties, events, messages, sidebar, sidebarPosts, clipboardReads, uiVisibility, clickableValues,
         advance: (ms: number) => { now += ms; },
         openSidebar: () => onPlayer(() => toggle.sidebar()),
         pointer: (kind: string, x: number, y: number) => {
@@ -465,9 +471,9 @@ test("the next stream link is fetched near the end, so an hour-long episode cann
 test("credits that start early bring the fetch forward with them", async () => {
     const p = longEpisode();
     await p.answer("api.introdb.app", { outro: { start_sec: 3000, end_sec: 3250 } });
-    moveTo(p, 2850);
+    moveTo(p, 2690);
     expect(asked(p, "manifest.json")).toBe(false);
-    moveTo(p, 2900);
+    moveTo(p, 2710);
     expect(asked(p, "manifest.json")).toBe(true);
 });
 
@@ -531,6 +537,8 @@ test("one addon that never answers cannot hold Next Episode", async () => {
 
 /** What IINA reports once a link dies: mpv leaps to the end, but nothing past `read` ever arrived. */
 function linkDies(p: ReturnType<typeof player>, position: number, read = position) {
+    // Playing on to the last of what was read, unless a jump led here.
+    if (read === position) moveTo(p, position);
     p.properties.set("time-pos", position);
     p.properties.set("eof-reached", true);
     p.properties.set("demuxer-cache-time", read);
@@ -588,6 +596,50 @@ test("jumping on a dead link never marks the episode watched", async () => {
     expect(p.loads.at(-1)?.[3]).toStartWith("start=1000,");
     expect(progress(p).watched).toBe(false);
     expect(progress(p).progress).toBeCloseTo(1000 / 36, 1);
+});
+
+/** A jump the video server refuses, as measured with IINA's mpv: nothing is read, so no cache time either. */
+function jumpFails(p: ReturnType<typeof player>) {
+    p.properties.set("demuxer-cache-time", 0);
+    // On its way to the last frame mpv is at the end for a moment before the flag says so.
+    p.properties.set("time-pos", 3600);
+    p.properties.set("percent-pos", 100);
+    p.properties.set("pause", true);
+    p.emit("mpv.pause.changed");
+    linkDies(p, 3600, 0);
+    p.properties.set("percent-pos", 100);
+}
+
+test("Skip Intro refused by the video server carries on after the intro, not at the end", async () => {
+    const p = watching();
+    await p.answer("api.introdb.app", {}); // For the episode this one replaced.
+    await p.answer("api.introdb.app", { intro: { start_sec: 1000, end_sec: 1060 } });
+    moveTo(p, 1001);
+    expect(p.view.content).toContain("Skip Intro");
+    p.click("intro");
+    jumpFails(p);
+    expect(progress(p).watched).toBe(false);
+    await p.answer("manifest.json", manifest);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    expect(p.loads.at(-1)?.[0]).toBe("https://media.example/GROUP.mkv");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1060.5,");
+    expect(p.properties.get("pause")).toBe(false);
+});
+
+test("arrow keys on a dead link move where the new one starts, and do not cancel it", async () => {
+    const p = watching();
+    jumpFails(p);
+    await p.answer("manifest.json", manifest);
+    // Each jump lifts the flag until it has failed as well.
+    p.properties.set("eof-reached", false);
+    moveTo(p, 1500);
+    jumpFails(p);
+    await p.answer("/stream/", { streams: [release("GROUP")] });
+    p.emit("mpv.client-message");
+    expect(p.loads.at(-1)?.[3]).toStartWith("start=1500,");
+    expect(p.properties.get("pause")).toBe(false);
+    expect(progress(p).watched).toBe(false);
 });
 
 test("a viewer who had paused stays paused on the new link", async () => {
@@ -707,6 +759,21 @@ test("TheIntroDB fills what IntroDB lacks and never overrides it", async () => {
     p.properties.set("time-pos", 1350);
     p.emit("mpv.time-pos.changed");
     expect(p.view.content).toContain("Skip Outro");
+});
+
+test("credits only IntroDB ends early are the end of the episode, not an outro with a scene after it", async () => {
+    const p = player();
+    p.properties.set("duration", 2759.5);
+    p.emit("iina.window-loaded");
+    p.play(payload);
+    p.emit("mpv.file-loaded");
+    p.properties.set("time-pos", 2620);
+    await p.answer("api.introdb.app", { outro: { start_sec: 2582.8, end_sec: 2705.3 } });
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Skip Outro");
+    await p.answer("theintrodb.org", { credits: [{ start_ms: 2_594_526, end_ms: null }] });
+    p.emit("mpv.time-pos.changed");
+    expect(p.view.content).toContain("Next Episode");
 });
 
 test("TheIntroDB is asked by TVDB id only when it knows the show but not the episode's IMDb numbering", async () => {
@@ -1208,4 +1275,97 @@ test("a pull that failed is tried again without waiting five minutes", async () 
     p.emit("iina.window-main.changed");
     await Bun.sleep(0);
     expect(asked(p, "/sync/activities")).toBe(true);
+});
+
+/** Loki S1E2 on record: credits from 3072s, though the first ones are on screen at 2910s. */
+async function creditsOnRecord(speech: string | null) {
+    const p = longEpisode();
+    p.properties.set("duration", 3192);
+    p.emit("mpv.file-loaded");
+    await p.answer("api.introdb.app", {});
+    await p.answer("api.introdb.app", { outro: { start_sec: 3072, end_sec: 3192 } });
+    const see = async (seconds: number, text: string) => {
+        p.screen.text = text;
+        moveTo(p, seconds);
+        await Bun.sleep(0);
+        p.emit("mpv.time-pos.changed");
+        return p.view.visible ? />([^<>]+)<\/button>/.exec(p.view.content)?.[1] : "none";
+    };
+    await see(2850, "");
+    if (speech === null) await p.answer("opensubtitles", { subtitles: [] });
+    else {
+        await p.answer("opensubtitles", { subtitles: [{ lang: "eng", url: "https://subs.example/1.srt" }] });
+        await p.answer("subs.example", speech);
+    }
+    await Bun.sleep(0);
+    return { p, see };
+}
+
+test("Next Episode appears with the first credits on screen, not the ones on record", async () => {
+    const { see, p } = await creditsOnRecord("1\n00:48:20,000 --> 00:48:21,000\nDamn it!\n");
+    expect(await see(2890, "AUDIO COMPUTERS")).toBe("none");
+    expect(await see(2910, "WRITTEN\nBY\nELISSA KARASIK")).toBe("none");
+    expect(await see(2914, "EXECUTIVE PRODUCER\nLOUIS D'ESPOSITO")).toBe("Next Episode");
+    // Going back before them hides it again, and the picture is not read twice.
+    const reads = p.screen.reads;
+    expect(await see(2912, "")).toBe("Next Episode");
+    expect(await see(3100, "")).toBe("Next Episode");
+    expect(p.screen.reads).toBe(reads);
+    expect(await see(2700, "")).toBe("none");
+});
+
+test("credits nobody has on record are found too, unless something is said after them", async () => {
+    for (const [said, expected] of [["00:48:20", "Next Episode"], ["00:52:50", "none"]]) {
+        const p = longEpisode();
+        p.properties.set("duration", 3192);
+        p.emit("mpv.file-loaded");
+        moveTo(p, 2895);
+        await p.answer("opensubtitles", { subtitles: [{ lang: "eng", url: "https://subs.example/1.srt" }] });
+        await p.answer("subs.example", `1\n${said},000 --> ${said},900\nHello?\n`);
+        await Bun.sleep(0);
+        for (const [at, text] of [[2910, "DIRECTED BY KATE HERRON"], [2915, "WRITTEN BY ERIC MARTIN"], [2920, ""]] as const) {
+            p.screen.text = text;
+            moveTo(p, at);
+            await Bun.sleep(0);
+        }
+        expect(p.view.visible ? "Next Episode" : "none").toBe(expected);
+    }
+});
+
+test("one credit laid over the closing scene is not the credits", async () => {
+    const { see } = await creditsOnRecord(null);
+    expect(await see(2910, "EXECUTIVE PRODUCER\nBRUNO HELLER")).toBe("none");
+    expect(await see(2914, "EXECUTIVE PRODUCER\nBRUNO HELLER")).toBe("none");
+    expect(await see(2990, "")).toBe("none");
+    expect(await see(3073, "")).toBe("Next Episode");
+});
+
+test("a scene between two parts of the credits is not offered up for skipping", async () => {
+    const { see, p } = await creditsOnRecord("1\n00:51:00,000 --> 00:51:02,000\nIs this Hel?\n");
+    const { reads } = p.screen;
+    await see(2910, "DIRECTED BY KATE HERRON");
+    expect(await see(2914, "WRITTEN BY ERIC MARTIN")).toBe("none");
+    // Nor is the picture touched while there are lines still to come.
+    expect(p.screen.reads).toBe(reads);
+    expect(await see(3073, "")).toBe("Next Episode");
+});
+
+test("a Mac that cannot read the picture keeps the credits on record", async () => {
+    const { see, p } = await creditsOnRecord(null);
+    p.screen.status = 1;
+    for (let at = 2860; at < 2960; at += 5) expect(await see(at, "DIRECTED BY KATE HERRON " + at)).toBe("none");
+    expect(p.screen.reads).toBeLessThan(6);
+    expect(await see(3073, "")).toBe("Next Episode");
+});
+
+test("keeping the display awake does not hold up other commands", () => {
+    // IINA answers a plugin's commands one after another, each once it has exited. Run directly,
+    // caffeinate kept a paste or a read of the picture waiting for up to its 30 seconds.
+    const p = longEpisode();
+    const awake = p.commands.filter((command) => command.join(" ").includes("caffeinate"));
+    expect(awake.length).toBeGreaterThan(0);
+    for (const [file, flag, script] of awake) {
+        expect([file, flag]).toEqual(["/bin/sh", "-c"]);
+        expect(script).toMatch(/^\/usr\/bin\/caffeinate -d -t \d+ >\/dev\/null 2>&1 &$/);
+    }
 });

@@ -480,13 +480,53 @@ test("Thousand-Year Blood War is one late season of Bleach, never that series' o
         .toEqual(["tvdb_id=74796&season=17&episode=32"]);
 });
 
+const NOTHING = { intro: null, recap: null, credits: null };
+const only = (type: "intro" | "recap" | "credits", start: number, end: number) =>
+    ({ ...NOTHING, [type]: { start, end } });
+
 test("the more trusted source keeps an interval whichever answered first", () => {
     const interval = (start: number) => ({ start, end: start + 10 });
-    expect(mergeSegments([
-        { intro: null, recap: null, credits: interval(1) },
-        { intro: interval(2), recap: null, credits: interval(2) },
-        { intro: interval(3), recap: interval(3), credits: interval(3) }
-    ])).toEqual({ intro: interval(2), recap: interval(3), credits: interval(1) });
+    expect(mergeSegments({ intro: null, recap: null, credits: interval(1) }, [
+        { intro: interval(20), recap: null, credits: interval(20) },
+        { intro: interval(300), recap: interval(300), credits: interval(300) }
+    ])).toEqual({ intro: interval(20), recap: interval(300), credits: interval(1) });
+});
+
+test("databases that agree outvote one timed against another cut", () => {
+    // Attack on Titan S1E6: Next Episode came up in the ending song and threw away the last scene.
+    const merged = mergeSegments(NOTHING, [
+        only("credits", 1357.6, 1447.6), only("credits", 1342, 1432), only("credits", 1341.8, 1432.1)
+    ]);
+    expect(merged.credits).toEqual({ start: 1341.8, end: 1432.1 });
+    expect(getOverlayAction(1360, merged, true, 1448.1)).toBe("credits");
+});
+
+test("TheIntroDB's edges are used where it agrees, since they are the closer ones", () => {
+    // Better Call Saul S3E3: the intro ends at 119.7 by its music, and 124 skipped into the story.
+    expect(mergeSegments(NOTHING, [
+        NOTHING, only("intro", 109, 124), only("intro", 106.5, 120.4)
+    ]).intro).toEqual({ start: 106.5, end: 120.4 });
+    // Succession S2E3: a minute apart is another cut, and trust decides as before.
+    expect(mergeSegments(NOTHING, [
+        NOTHING, only("intro", 195, 287), only("intro", 134.1, 223.1)
+    ]).intro).toEqual({ start: 195, end: 287 });
+    // Two others agreeing without it still beat it.
+    expect(mergeSegments(NOTHING, [
+        only("intro", 60, 150), only("intro", 61, 151), only("intro", 0, 90)
+    ]).intro).toEqual({ start: 60, end: 150 });
+    // Same start, very different end: not the same intro.
+    expect(mergeSegments(NOTHING, [
+        NOTHING, only("intro", 0, 114), only("intro", 0, 20)
+    ]).intro).toEqual({ start: 0, end: 114 });
+});
+
+test("credits that one database ends early still close the episode", () => {
+    // Stranger Things S2E4: the dubbing cast rolls to the end, but IntroDB stops 54s before it.
+    const merged = mergeSegments(NOTHING, [
+        NOTHING, only("credits", 2582.8, 2705.3), only("credits", 2594.5, 2759.5)
+    ]);
+    expect(merged.credits).toEqual({ start: 2594.5, end: 2759.5 });
+    expect(getOverlayAction(2600, merged, true, 2759.5)).toBe("next");
 });
 
 test("Skip Intro is offered just before the marked start, since markers run a few seconds late", () => {

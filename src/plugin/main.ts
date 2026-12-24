@@ -30,8 +30,10 @@ import {
     removeHistoryEntry
 } from "../shared/history";
 import {
+    buildOpenSubtitlesUrl,
     buildStremioStreamUrl,
     findNextEpisode,
+    isCompatibleSubtitleId,
     isImdbId,
     parseEpisodeOrder,
     parseMediaTypePreference,
@@ -75,6 +77,7 @@ import {
     getOverlayAction,
     isNearEnd,
     mergeSegments,
+    NEXT_EPISODE_TAIL_SEC,
     parseAniSkipInterval,
     parseIntroDbSegment,
     parseTheIntroDbSegments,
@@ -86,8 +89,9 @@ import {
 } from "./intro";
 import { createPlistSafeStore, parseLanguagePreference } from "./preferences";
 import { formatError, isHttpUrl, logDebug, sanitizeMediaTitle } from "./utils";
-import { startSubtitleSearch } from "./subtitles";
+import { startSubtitleSearch, subtitleCandidates, subtitleLanguage } from "./subtitles";
 import { createOverlayInput, OVERLAY_BUTTON_LAYOUT } from "./overlay-input";
+import { CREDITS_SEARCH_SEC, extendCredits, startCreditsSearch, type CreditsSearch } from "./credits";
 
 const { core, event, global, http, input, mpv, overlay, sidebar, utils } = iina;
 // Every write goes through here: IINA's property list cannot hold a null, and one in the value
@@ -130,6 +134,8 @@ let episodeWatchState = parseEpisodeWatchState(
 let introInterval: IntroInterval | null = null;
 let recapInterval: IntroInterval | null = null;
 let creditsInterval: IntroInterval | null = null;
+/** Looks for credits that begin before the ones on record. */
+let creditsSearch: CreditsSearch | null = null;
 let playbackRevision = 0;
 let subtitles: ReturnType<typeof startSubtitleSearch> = null;
 let activeCour: Promise<AnimeCourEpisode | null> = Promise.resolve(null);
@@ -146,8 +152,8 @@ let nextFetchInFlight = false;
 let nextRequestedAt: number | null = null;
 /** Debrid links can expire within the hour; past this the link is fetched again. */
 const PREFETCH_FRESH_MS = 30 * 60_000;
-/** How long before the credits the link is fetched: ahead of the button, and still new. */
-const PREFETCH_LEAD_SEC = 120;
+/** How long before the credits the link is fetched: ahead of a button that comes early, and still new. */
+const PREFETCH_LEAD_SEC = 300;
 /** How long a press waits for every addon before settling for what has arrived. */
 const NEXT_REQUEST_WAIT_MS = 10_000;
 /** The playing stream stopped before its end; a replacement is on its way or was not found. */
@@ -159,7 +165,7 @@ interface DeadStream {
     settled: boolean;
 }
 let deadStream: DeadStream | null = null;
-/** Where playback last really was. Not a jump's target: mpv only reports back once it has failed. */
+/** Where playback last was or was sent, up to the last half minute. A quick failure hides a jump's target. */
 let lastPosition: number | null = null;
 let lastPaused = false;
 /** Where the last replacement resumed; stopping there again means a new link does not help. */
@@ -167,6 +173,8 @@ let reopenedAt: number | null = null;
 let pauseWhenReopened = false;
 const REOPEN_PROGRESS_SEC = 10;
 const REOPEN_EVENT = "popcorn-stream-ready";
+/** Clips and trailers have no credits worth reading the picture for. */
+const MIN_CREDITS_SEARCH_DURATION_SEC = 600;
 const addonManifests = new Map<string, Promise<AddonManifest>>();
 
 function setPlayerUIHidden(hidden: boolean): void {
@@ -470,6 +478,8 @@ function clearIntro(): void {
     introInterval = null;
     recapInterval = null;
     creditsInterval = null;
+    creditsSearch?.dispose();
+    creditsSearch = null;
     nextEpisode = null;
     prefetchedNextEpisode = null;
     prefetchedNextEpisodeAt = 0;
@@ -625,16 +635,27 @@ function updateDeadStream(): boolean {
     const position = mpv.getNumber("time-pos");
     const duration = mpv.getNumber("duration");
     const ended = mpv.getFlag("eof-reached");
-    // Playback that ran dry stays put, and may do so before a single update; a jump goes to the end.
-    if (!ended || (!deadStream && isShortOfEnd(position, duration))) lastPosition = position;
+    // Unavailable, so 0, when a jump failed before anything arrived. A good file always has its last
+    // frames read by the time it ends, even after a jump straight there.
+    const read = mpv.getNumber("demuxer-cache-time");
+    // The last half minute is no evidence: mpv moves there by itself once a jump has failed.
+    if ((!ended || lastPosition === null) && isShortOfEnd(position, duration)) lastPosition = position;
+    const brokenOff = lastPosition !== null && isShortOfEnd(read || lastPosition, duration);
+    if (deadStream && !deadStream.settled && (ended || !(read >= position))) {
+        // A jump lifts the flag until it has failed too. The new link starts where the viewer wants to be.
+        deadStream.position = lastPosition ?? deadStream.position;
+        return true;
+    }
     if (!ended) {
+        // On its way to the last frame mpv is there for a moment before the flag says so.
+        if (brokenOff && !isShortOfEnd(position, duration) && position > 0) return true;
         lastPaused = mpv.getFlag("pause");
         // Still running, or the viewer went back to a part that was already read.
         deadStream = null;
         return false;
     }
     if (deadStream) return true;
-    if (lastPosition === null || !isShortOfEnd(mpv.getNumber("demuxer-cache-time"), duration)) return false;
+    if (lastPosition === null || !brokenOff) return false;
 
     deadStream = { position: lastPosition, paused: lastPaused, streams: [], loaded: false, settled: false };
     overlayAction = null;
@@ -752,15 +773,39 @@ function applyOverlayState(): void {
 
 function updateIntroOverlay(): void {
     if (!windowReady) return;
+    const time = mpv.getNumber("time-pos");
+    const duration = mpv.getNumber("duration");
     const action = getOverlayAction(
-        mpv.getNumber("time-pos"),
-        { intro: introInterval, recap: recapInterval, credits: creditsInterval },
+        time,
+        { intro: introInterval, recap: recapInterval, credits: findCredits(time, duration) },
         nextEpisode !== null && nextRequestedAt === null,
-        mpv.getNumber("duration")
+        duration
     );
     if (action === overlayAction) return;
     overlayAction = action;
     applyOverlayState();
+}
+
+/** The credits on record, or from where they were seen to begin when that is earlier. */
+function findCredits(time: number, duration: number): IntroInterval | null {
+    // Without a duration there is no telling where the end is.
+    if (!creditsSearch || !(duration > MIN_CREDITS_SEARCH_DURATION_SEC)) return creditsInterval;
+    const known = creditsInterval?.start ?? duration;
+    creditsSearch.update(time, Math.min(known, duration - NEXT_EPISODE_TAIL_SEC) - CREDITS_SEARCH_SEC, known);
+    const start = creditsSearch.start(known);
+    return start === null ? creditsInterval : extendCredits(creditsInterval, start, duration);
+}
+
+/** What is said in the episode, in any release's English subtitles: only its timing is used. */
+async function loadSpeech(episode: Episode, release: string): Promise<string> {
+    if (!isCompatibleSubtitleId(episode.id)) return "";
+    const found = subtitleCandidates(
+        await json.getJson(buildOpenSubtitlesUrl("series", episode.id)),
+        "OpenSubtitles", subtitleLanguage("English"), release, mpv.getNumber("container-fps"), episode
+    ).sort((a, b) => b.score - a.score);
+    if (!found[0]) return "";
+    const reply = await http.get(found[0].url, { params: {}, headers: {}, data: {} });
+    return reply.statusCode === 200 ? String(reply.text ?? "") : "";
 }
 
 function updateSubtitles(): void {
@@ -782,9 +827,9 @@ function handleTimePositionChanged(): void {
 }
 
 /**
- * Sources in order of trust, each filling only what the ones before it lack: chapters come from
- * the file itself, AniSkip matches anime by runtime, IntroDB covers everything, and TheIntroDB
- * covers its gaps - where the two disagreed, a third source sided with IntroDB twice as often.
+ * Chapters come from the file itself, so they win. The databases are compared (`mergeSegments`), and
+ * where none agree they rank: AniSkip matches anime by runtime, then IntroDB, then TheIntroDB, since
+ * where those two disagreed a third source sided with IntroDB twice as often.
  * Each is sanitized before merging, so an implausible interval cannot hold a good one's place.
  */
 async function resolvePlaybackIntervals(revision: number): Promise<void> {
@@ -814,19 +859,19 @@ async function resolvePlaybackIntervals(revision: number): Promise<void> {
     // They run together rather than one after the other. Chained, a slow or unreachable anime
     // lookup withheld IntroDB's answer as well, and the Skip Intro it already had never appeared.
     const none: PlaybackSegments = { intro: null, recap: null, credits: null };
-    const sources = [inFile, none, none, none];
+    const databases = [none, none, none];
     const store = (rank: number) => (part: PlaybackSegments | null): void => {
         if (!part || !isCurrentRequest(revision, playbackRevision)) return;
-        sources[rank] = sanitizeSegments(part, duration);
-        applySegments(mergeSegments(sources));
+        databases[rank] = sanitizeSegments(part, duration);
+        applySegments(mergeSegments(inFile, databases));
     };
     await Promise.all([
         // AniSkip is not asked for recaps, so it has nothing to add to a complete pair.
         inFile.intro && inFile.credits
             ? null
-            : loadAniSkipSegments(revision, context, episode, duration).then(store(1)),
-        loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(2)),
-        loadTheIntroDbSegments(revision, context, episode, duration).then(store(3))
+            : loadAniSkipSegments(revision, context, episode, duration).then(store(0)),
+        loadIntroDbSegments(revision, context.media.imdbId, episode).then(store(1)),
+        loadTheIntroDbSegments(revision, context, episode, duration).then(store(2))
     ]);
 }
 
@@ -837,8 +882,11 @@ async function resolvePlaybackIntervals(revision: number): Promise<void> {
  */
 function seekToSeconds(seconds: number): void {
     if (!Number.isFinite(seconds) || seconds < 0) return;
+    const target = seconds + 0.5;
     try {
-        mpv.set("time-pos", Math.max(0, seconds + 0.5));
+        mpv.set("time-pos", target);
+        // Should the jump fail, the new link starts past the interval that was skipped.
+        if (isShortOfEnd(target, mpv.getNumber("duration"))) lastPosition = target;
     } catch (error) {
         logDebug("Popcorn: Seek failed:", formatError(error));
     }
@@ -1333,6 +1381,13 @@ event.on("mpv.file-loaded", () => {
     const { episode, episodes } = activePlaybackContext;
     nextEpisode = episode ? findNextEpisode(episodes, episode) : null;
     void resolvePlaybackIntervals(revision);
+    if (episode && parseSkipSegments(preferences.get("skipSegments"))) {
+        const release = activeStreamRelease || playingReleaseName();
+        creditsSearch = startCreditsSearch(
+            () => loadSpeech(episode, release),
+            (error) => logDebug("Popcorn: Could not read the picture:", formatError(error))
+        );
+    }
     const language = parseLanguagePreference(preferences.get("preferredSubtitle"));
     if (language) {
         try {

@@ -31,7 +31,7 @@ Before finishing a change:
 
 ## Project Scope
 
-Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.9.1`) for discovering media and playing direct streams supplied by configured Stremio addons.
+Popcorn for IINA is an IINA JavaScript plugin (`xyz.brbc.popcorn`, version `2.10.0`) for discovering media and playing direct streams supplied by configured Stremio addons.
 
 Supported behavior:
 
@@ -70,6 +70,7 @@ Open the owner file and its test first. Follow imports only when the actual flow
 | Global menu, `Shift+P`, managed player creation | `src/plugin/global.ts` | `src/plugin/global.test.ts` |
 | Player lifecycle, sidebar messages, playback orchestration | `src/plugin/main.ts` | `src/plugin/main.test.ts`, `src/plugin/playback.ts`, `src/plugin/playback.test.ts` |
 | Skip intro/recap/credits intervals, next-episode tail | `src/plugin/intro.ts` | `src/plugin/intro.test.ts`, overlay rendering in `src/plugin/main.ts` |
+| Finding the first credits on screen | `src/plugin/credits.ts` | `src/plugin/credits.test.ts`, player wiring in `src/plugin/main.test.ts` |
 | Overlay button geometry and native pointer handling | `src/plugin/overlay-input.ts` | `src/plugin/overlay-input.test.ts`, player wiring in `src/plugin/main.test.ts` |
 | Automatic subtitle search, release matching and temporary tracks | `src/plugin/subtitles.ts` | `src/plugin/subtitles.test.ts`, player wiring in `src/plugin/main.test.ts` |
 | Aligning SRT cues to embedded track timings | `src/plugin/subtitle-sync.ts` | `src/plugin/subtitle-sync.test.ts`, `src/plugin/main.test.ts` |
@@ -250,7 +251,7 @@ timeout clears a start that never completes. URLs remain in memory, never in DOM
 
 `src/ui/app.ts` posts a `PlayItem` message. `src/plugin/main.ts` validates the URL, replaces playback through mpv, applies the media title, restores progress, records local history, and scrobbles when Trakt is connected. mpv events drive progress, watched thresholds, intro/credit controls, EOF handling, and next-episode presentation. The prefetched next stream is chosen by `pickNextEpisodeStream`: cached-first (a stream that can start now outranks a better one that cannot), then the user's preferred audio and subtitle languages (`preferredAudio`/`preferredSubtitle` preferences, unknown language states neutral, never negative), then closest resolution to the current stream with higher quality winning ties.
 
-The next link is fetched when playback comes within `PREFETCH_LEAD_SEC` (120s) of the credits or the tail (`isNearEnd`), never when the episode starts: debrid links expire, and one fetched at the start was past `PREFETCH_FRESH_MS` (30 min) by the end of any longer episode, so Next Episode never played on hour-long shows. `updateNextEpisode` drives it from time-pos/pause events. The button is offered whenever a next episode exists; a press without a fresh link sets `nextRequestedAt`, fetches, and resumes if paused, because the reply may only be acted on from a player event. It waits for every addon up to `NEXT_REQUEST_WAIT_MS` (10s), then plays the best stream that has arrived, or opens the sidebar on the next episode's list when none has.
+The next link is fetched when playback comes within `PREFETCH_LEAD_SEC` (300s) of the credits or the tail (`isNearEnd`), never when the episode starts: debrid links expire, and one fetched at the start was past `PREFETCH_FRESH_MS` (30 min) by the end of any longer episode, so Next Episode never played on hour-long shows. `updateNextEpisode` drives it from time-pos/pause events. The button is offered whenever a next episode exists; a press without a fresh link sets `nextRequestedAt`, fetches, and resumes if paused, because the reply may only be acted on from a player event. It waits for every addon up to `NEXT_REQUEST_WAIT_MS` (10s), then plays the best stream that has arrived, or opens the sidebar on the next episode's list when none has.
 
 **A link that dies mid-episode** (expired or cut off) looks like the end of the file: IINA pauses, or a
 jump lands on the last second, which used to mark the episode watched. `updateDeadStream` tells them
@@ -261,7 +262,15 @@ same release name, else the closest one. The reply only sends mpv a `script-mess
 `client-message` event is on IINA's main queue, where `reopenDeadStream` loads it with `start=` and the
 same tracks. IINA unpauses every file it loads, so a paused viewer is paused again on
 `playback-restart`. Stopping at the same spot twice, or finding nothing, opens the episode's list.
-After a jump it resumes from before it: mpv never reports the target. Needs IINA's default of keeping
+**A jump the server refuses** (Skip Intro, arrow keys) reads nothing, so `demuxer-cache-time` is
+unavailable and IINA returns 0. That used to pass for a normal ending: the player sat paused on the last
+second, the episode counted as watched, and no later jump helped, because mpv never contacts the server
+again after a failed one. At the end of a good MKV or MP4 the last frames have always been read, even
+after a jump there, so an end with nothing read is a dead link. `lastPosition` holds the target when mpv
+reports it or `seekToSeconds` set it, else where playback was; the last 30s are ignored because mpv moves
+there itself. A jump while the new link is being fetched lifts the flag briefly, so it moves the restart
+position instead of cancelling the fetch. On 2026-12-24 old and new builds ran side by side in IINA 1.5.2
+against a server refusing old links: only the old one got stuck. Needs IINA's default of keeping
 the window open at the end of a file. IINA 1.5.2 passed 22 of 22 checks against a local server with
 links expired on demand, and a real stream cut mid-play recovered through its addon with its tracks.
 `mpv.eof-reached.changed` never fired in those runs; read the flag from another event instead.
@@ -269,7 +278,8 @@ links expired on demand, and a real stream cut mid-play recovered through its ad
 ### Skip segments and next episode
 
 `src/plugin/intro.ts` owns the interval logic; `resolvePlaybackIntervals` in `src/plugin/main.ts`
-consults sources in order of trustworthiness, each filling only what the previous one left missing:
+takes the file's own chapters first, then compares the databases (`mergeSegments`). Where none agree,
+the order below decides:
 
 1. **mpv chapters** (`INTRO_CHAPTERS`, `RECAP_CHAPTER`, `CREDITS_CHAPTER`) — from the file
    itself, so always preferred and never needs a network call.
@@ -284,8 +294,8 @@ consults sources in order of trustworthiness, each filling only what the previou
    `media_not_found`: a TVDB id can name an older series, so Thousand-Year Blood War would get
    original Bleach timings. `TVDB_SEASONS` maps that show to TVDB season 17 explicitly, checked
    against IntroDB and AniSkip. It ranks below IntroDB because a third source sided with IntroDB
-   in 22 of 34 disagreements. Its usage terms were read only second hand (free clients allowed,
-   commercial use needs permission).
+   in 22 of 34 disagreements. Its terms allow free, non-commercial client-side use; commercial use
+   needs a licence, and attribution is requested rather than required.
 5. **Tail fallback** — when no source supplied a credits interval, Next Episode appears in the last
    `NEXT_EPISODE_TAIL_SEC` seconds. It never widens a known credits interval, and is suppressed
    below `MIN_TAIL_DURATION_SEC` so short clips do not become one long tail.
@@ -294,10 +304,33 @@ A chapter called `OP`/`Opening` beats one called `Intro`: releases marking both 
 cold open, and skipping that skipped the episode. The last run of credits chapters wins. Every source is sanitized before it is merged, so a bad interval cannot block
 a good one, and the databases are asked unless the chapters already supply intro, recap and credits.
 
+**Databases vote.** Times are typed by people against whichever cut they had. Measured on 60 episodes of
+30 shows in December 2026, with the audio neighbouring episodes share as the reference: taking the first
+source with an answer landed Skip Intro over 2s into the story in 10 of 30 episodes (IntroDB 5s late on
+Better Call Saul), and let one AniSkip entry for another cut outvote two databases that agreed, so Attack
+on Titan S1E6 lost its last scene. Two databases that agree now win, and TheIntroDB supplies the edges
+when it is one of them: 3 of 30. Credits are compared by start only, because IntroDB ends some before the
+dubbing cast has rolled (Stranger Things S2 showed Skip Outro into more credits); of 54 episodes where
+only TheIntroDB ran to the end of the file, 52 had nothing said afterwards, one a trailer, and one had
+subtitles for another cut. Audio fingerprinting, as Plex and Jellyfin do, was considered and rejected: eight
+shows without an intro on record shared at most 10s of audio, and Loki's credits share none.
+
 **Skip Outro or Next Episode.** Credits with more than `POST_CREDITS_MIN_SEC` (10s) of file after
 them are an outro to skip, however close to the end; Next Episode takes over once they are passed.
 Credits that close the file offer Next Episode. The former 60s cutoff hid epilogues and previews:
 of 48 anime episodes measured in December 2026, 30 hold 10-60s behind the ending song.
+
+**Credits that begin before the ones on record.** Many shows run titles over artwork and only then roll
+text on black; chapters and databases often mark the second part, which made Next Episode 1m46s to
+2m46s late on five of 22 episodes measured. `src/plugin/credits.ts` reads the picture: from the last
+line of speech (OpenSubtitles timing, `lastSpoken`) to the known credits, mpv saves a frame every 4s and
+macOS's Vision, through `osascript`, returns its text. Two different credit cards within 30s are the
+start (`isCreditText`); one is not, since some shows lay "Executive Producer" over the last scene. It
+only ever moves the start earlier. Waiting for the last line also protects a scene between two parts
+(Loki S1E4) and keeps frame grabs, which cost about two dropped frames each in 4K, out of scenes.
+Rejected on the evidence: the last line alone (Breaking Bad S1E6 plays 85 wordless seconds of story),
+and gating on visible subtitles (lyrics run over credits). English role names only. Replies store
+state; player events paint.
 
 Measured IntroDB coverage over 36 episodes of 12 popular shows: intro 92%, outro 97%, **recap 14%**.
 Skip Recap is wired end to end, but the database rarely holds recap entries, so it seldom appears.
@@ -549,6 +582,9 @@ episodes while retaining its selected season and scroll position.
 
 - Global and player plugin instances have different APIs and lifecycles. `global.ts` owns menu/player creation; `main.ts` owns player APIs.
 - Do not add repeating JavaScript timers (`setInterval`) to plugin runtime entries. IINA 1.4.4 can retain the timer while unloading its weak plugin instance, causing a native crash when the callback calls an IINA API. Prefer IINA/mpv events.
+- `utils.exec` settles a plugin's commands one at a time, each after its process has exited. A command
+  that keeps running holds up every later one: `caffeinate -t 30` delayed a paste or a frame read by up
+  to 30s until `sleep.ts` started it detached. Never await or directly run a long-lived process.
 - Do not set the splash file icon at runtime. On macOS 27, `NSWorkspace.setIcon` through `osascript` faults inside IconServices and can take IINA down with it.
 - A short player-side `setTimeout` currently delays sidebar display by 300 ms. Do not expand timer usage without verifying uninstall behavior.
 - The preference webview exposes an asynchronous `window.iina.preferences` bridge, not the plugin runtime's full `iina` APIs.
@@ -646,7 +682,10 @@ git var GIT_COMMITTER_IDENT
 
 ## Current Working State
 
-The `2.9.1` release raises `ghVersion` to 32 and makes a finished Simkl sync show on the home screen.
+The `2.10.0` release raises `ghVersion` to 33: databases vote on skip times, credits are found by reading
+the picture, and a jump the server refuses gets a new link instead of ending the episode.
+
+The `2.9.1` release raised `ghVersion` to 32 and makes a finished Simkl sync show on the home screen.
 
 The `2.9.0` release raised `ghVersion` to 31 and added TheIntroDB, Skip Outro before a closing scene,
 a next-episode link fetched near the end, and replacement of a link that dies while watching. All are
@@ -872,7 +911,7 @@ Remove or revise current-state entries as soon as they are committed, verified, 
   which TheIntroDB has since covered. Every "before" marked "season 1's" was wrong data that looked right.
 - The skip databases run together rather than one after the other. Chained, the anime id lookup
   sat in front of IntroDB, so a slow or unreachable lookup withheld an intro IntroDB already had
-  and Skip Intro stopped appearing. `mergeSegments` then picks by trust, not by who answered first.
+  and Skip Intro stopped appearing. `mergeSegments` then compares them, whoever answered first.
 - The overlay's Next Episode transitioned and IINA then died: that session's log ends with no
   `App will terminate`, and IINA stopped logging ~49s before the process went while mpv kept
   decoding, so its main thread froze. The cause is NOT established. A first theory blamed the

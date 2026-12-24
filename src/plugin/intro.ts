@@ -420,10 +420,32 @@ export function buildTheIntroDbQueries(
     ];
 }
 
-/** Each interval from the first source holding it, so trust decides and not who answered first. */
-export function mergeSegments(sources: PlaybackSegments[]): PlaybackSegments {
-    const pick = (type: keyof PlaybackSegments) =>
-        sources.find((source) => source[type])?.[type] ?? null;
+/** Two databases this close mean the same intro or recap; further apart is a different cut. */
+const SAME_SEGMENT_SEC = 10;
+/** Credits fade in, so their start is marked less exactly. */
+const SAME_CREDITS_SEC = 15;
+
+/**
+ * The file's own chapters win. Databases, in order of trust with TheIntroDB last, are then compared:
+ * one timed against another cut loses to two that agree, and among those that agree TheIntroDB is
+ * used, since its edges are closer. Against the audio of 30 episodes that took skips landing over
+ * two seconds into the story from 10 to 3. With no agreement the most trusted one is used.
+ */
+export function mergeSegments(chapters: PlaybackSegments, databases: PlaybackSegments[]): PlaybackSegments {
+    const precise = databases[databases.length - 1];
+    const pick = (type: keyof PlaybackSegments): IntroInterval | null => {
+        const found = databases.flatMap((source) => source[type] ?? []);
+        // Credits are compared by their start alone: IntroDB ends some before the dubbing cast has
+        // rolled. Of 54 episodes with subtitles where TheIntroDB ran them to the end of the file, 52
+        // had nothing said after IntroDB's end; one had a trailer, one subtitles for another cut.
+        const same = (a: IntroInterval, b: IntroInterval) => type === "credits"
+            ? Math.abs(a.start - b.start) <= SAME_CREDITS_SEC
+            : Math.abs(a.start - b.start) <= SAME_SEGMENT_SEC && Math.abs(a.end - b.end) <= SAME_SEGMENT_SEC;
+        const agreeing = found
+            .map((interval) => found.filter((other) => same(interval, other)))
+            .reduce((best, group) => group.length > best.length ? group : best, []);
+        return chapters[type] ?? agreeing.find((interval) => interval === precise?.[type]) ?? agreeing[0] ?? null;
+    };
     return { intro: pick("intro"), recap: pick("recap"), credits: pick("credits") };
 }
 
